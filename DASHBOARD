@@ -1,0 +1,100 @@
+
+    
+  
+#!/data/data/com.termux/files/usr/bin/bash
+
+BASE="$HOME/.roblox_dashboard"
+ACCOUNTS="$BASE/accounts"
+REJOIN="$BASE/rejoin"
+TMP="$BASE/tmp"
+PIDFILE="$BASE/rejoin.pid"
+LOGFILE="$BASE/rejoin.log"
+
+mkdir -p "$ACCOUNTS" "$REJOIN" "$TMP"
+chmod 700 "$BASE" "$ACCOUNTS" "$REJOIN" "$TMP"
+
+pause() { echo; read -rp "Tekan ENTER untuk kembali..." _; }
+
+check_root() {
+    su -c id >/dev/null 2>&1
+}
+
+get_accounts() {
+    ACCOUNT_FILES=()
+    for f in "$ACCOUNTS"/*.cookie; do
+        [ -f "$f" ] && ACCOUNT_FILES+=("$f")
+    done
+}
+
+list_accounts() {
+    get_accounts
+    if [ "${#ACCOUNT_FILES[@]}" -eq 0 ]; then
+        echo "Belum ada akun."
+        return
+    fi
+    local i=1 f pkg username type
+    for f in "${ACCOUNT_FILES[@]}"; do
+        pkg="$(basename "$f" .cookie)"
+        username="Belum diatur"
+        type="Belum diatur"
+        [ -f "$REJOIN/$pkg.username" ] && username="$(cat "$REJOIN/$pkg.username")"
+        [ -f "$REJOIN/$pkg.type" ] && type="$(cat "$REJOIN/$pkg.type")"
+        printf ' [%d] %s | %s | %s\n' "$i" "$pkg" "$username" "$type"
+        i=$((i+1))
+    done
+}
+
+select_account() {
+    get_accounts
+    if [ "${#ACCOUNT_FILES[@]}" -eq 0 ]; then
+        echo "[!] Belum ada akun."
+        return 1
+    fi
+    echo
+    list_accounts
+    echo
+    read -rp "Pilih nomor akun: " choice
+    if ! [[ "$choice" =~ ^[0-9]+$ ]] || [ "$choice" -lt 1 ] || [ "$choice" -gt "${#ACCOUNT_FILES[@]}" ]; then
+        echo "[!] Pilihan tidak valid."
+        return 1
+    fi
+    SELECTED_FILE="${ACCOUNT_FILES[$((choice-1))]}"
+    SELECTED_PACKAGE="$(basename "$SELECTED_FILE" .cookie)"
+    return 0
+}
+
+valid_package() {
+    [[ "$1" =~ ^[A-Za-z0-9_]+([.][A-Za-z0-9_]+)+$ ]]
+}
+
+add_account() {
+    echo
+    echo "=== TAMBAH ROBLOX ACCOUNT ==="
+    read -rp "Package name (contoh com.roblox.clienu): " pkg
+    if ! valid_package "$pkg"; then
+        echo "[!] Package tidak valid."
+        return
+    fi
+    if [ -f "$ACCOUNTS/$pkg.cookie" ]; then
+        echo "[!] Package sudah terdaftar."
+        return
+    fi
+
+    read -rp "Username Roblox: " username
+    if [ -z "$username" ]; then
+        echo "[!] Username wajib diisi."
+        return
+    fi
+
+    read -rsp "Cookie .ROBLOSECURITY: " cookie
+    echo
+    if [ -z "$cookie" ]; then
+        echo "[!] Cookie kosong."
+        return
+    fi
+
+    printf '%s' "$cookie" > "$ACCOUNTS/$pkg.cookie"
+    chmod 600 "$ACCOUNTS/$pkg.cookie"
+    printf '%s' "$username" > "$REJOIN/$pkg.username"
+    chmod 600 "$REJOIN/$pkg.username"
+
