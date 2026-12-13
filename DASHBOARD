@@ -1,344 +1,386 @@
+
 #!/data/data/com.termux/files/usr/bin/bash
+
+# ==========================================
+#       ROBLOX MULTI-ACCOUNT DASHBOARD
+# ==========================================
 
 BASE="$HOME/.roblox_dashboard"
 ACCOUNTS="$BASE/accounts"
-REJOIN="$BASE/rejoin"
-TMP="$BASE/tmp"
-PIDFILE="$BASE/rejoin.pid"
-LOGFILE="$BASE/rejoin.log"
 
-mkdir -p "$ACCOUNTS" "$REJOIN" "$TMP"
-chmod 700 "$BASE" "$ACCOUNTS" "$REJOIN" "$TMP"
+mkdir -p "$ACCOUNTS"
+chmod 700 "$BASE" "$ACCOUNTS"
 
-pause() { echo; read -rp "Tekan ENTER untuk kembali..." _; }
+# Chrome cookie timestamps
+EXPIRES_UTC=13569465600000000
+NOW_UTC=13378000000000000
+
+# ==========================================
+# UTILITIES
+# ==========================================
+
+pause() {
+    echo
+    read -rp "Tekan ENTER untuk kembali..."
+}
 
 check_root() {
-    su -c id >/dev/null 2>&1
-}
-
-get_accounts() {
-    ACCOUNT_FILES=()
-    for f in "$ACCOUNTS"/*.cookie; do
-        [ -f "$f" ] && ACCOUNT_FILES+=("$f")
-    done
-}
-
-list_accounts() {
-    get_accounts
-    if [ "${#ACCOUNT_FILES[@]}" -eq 0 ]; then
-        echo "Belum ada akun."
-        return
-    fi
-    local i=1 f pkg username type
-    for f in "${ACCOUNT_FILES[@]}"; do
-        pkg="$(basename "$f" .cookie)"
-        username="Belum diatur"
-        type="Belum diatur"
-        [ -f "$REJOIN/$pkg.username" ] && username="$(cat "$REJOIN/$pkg.username")"
-        [ -f "$REJOIN/$pkg.type" ] && type="$(cat "$REJOIN/$pkg.type")"
-        printf ' [%d] %s | %s | %s\n' "$i" "$pkg" "$username" "$type"
-        i=$((i+1))
-    done
-}
-
-select_account() {
-    get_accounts
-    if [ "${#ACCOUNT_FILES[@]}" -eq 0 ]; then
-        echo "[!] Belum ada akun."
+    if ! su -c id >/dev/null 2>&1; then
+        echo "[!] Root tidak tersedia!"
         return 1
     fi
-    echo
-    list_accounts
-    echo
-    read -rp "Pilih nomor akun: " choice
-    if ! [[ "$choice" =~ ^[0-9]+$ ]] || [ "$choice" -lt 1 ] || [ "$choice" -gt "${#ACCOUNT_FILES[@]}" ]; then
-        echo "[!] Pilihan tidak valid."
-        return 1
-    fi
-    SELECTED_FILE="${ACCOUNT_FILES[$((choice-1))]}"
-    SELECTED_PACKAGE="$(basename "$SELECTED_FILE" .cookie)"
     return 0
 }
 
 valid_package() {
-    [[ "$1" =~ ^[A-Za-z0-9_]+([.][A-Za-z0-9_]+)+$ ]]
+    [[ "$1" =~ ^[a-zA-Z0-9_]+(\.[a-zA-Z0-9_]+)+$ ]]
 }
+
+list_accounts() {
+    local count=0
+
+    for file in "$ACCOUNTS"/*.cookie; do
+        [ -f "$file" ] || continue
+        count=$((count + 1))
+        echo " [$count] $(basename "$file" .cookie)"
+    done
+
+    if [ "$count" -eq 0 ]; then
+        echo " Belum ada akun."
+    fi
+}
+
+get_package() {
+    local files=()
+    local i=1
+
+    for file in "$ACCOUNTS"/*.cookie; do
+        [ -f "$file" ] || continue
+        files+=("$file")
+    done
+
+    if [ ${#files[@]} -eq 0 ]; then
+        echo "[!] Belum ada akun!"
+        return 1
+    fi
+
+    echo
+    list_accounts
+    echo
+
+    read -rp "Pilih nomor akun: " choice
+
+    if ! [[ "$choice" =~ ^[0-9]+$ ]] ||
+       [ "$choice" -lt 1 ] ||
+       [ "$choice" -gt ${#files[@]} ]; then
+        echo "[!] Pilihan tidak valid."
+        return 1
+    fi
+
+    SELECTED_FILE="${files[$((choice - 1))]}"
+    SELECTED_PACKAGE="$(basename "$SELECTED_FILE" .cookie)"
+
+    return 0
+}
+
+# ==========================================
+# ADD ACCOUNT
+# ==========================================
 
 add_account() {
     echo
-    echo "=== TAMBAH ROBLOX ACCOUNT ==="
-    read -rp "Package name (contoh com.roblox.clienu): " pkg
-    if ! valid_package "$pkg"; then
-        echo "[!] Package tidak valid."
-        return
-    fi
-    if [ -f "$ACCOUNTS/$pkg.cookie" ]; then
-        echo "[!] Package sudah terdaftar."
+    echo "=== ADD ROBLOX ACCOUNT ==="
+
+    read -rp "Package name: " PKG
+
+    if ! valid_package "$PKG"; then
+        echo "[!] Package name tidak valid."
         return
     fi
 
-    read -rp "Username Roblox: " username
-    if [ -z "$username" ]; then
-        echo "[!] Username wajib diisi."
-        return
+    COOKIE_FILE="$ACCOUNTS/$PKG.cookie"
+
+    if [ -f "$COOKIE_FILE" ]; then
+        read -rp "Akun sudah ada. Update cookie? (y/n): " answer
+        [[ "$answer" == "y" || "$answer" == "Y" ]] || return
     fi
 
-    read -rsp "Cookie .ROBLOSECURITY: " cookie
     echo
-    if [ -z "$cookie" ]; then
+    echo "Masukkan cookie .ROBLOSECURITY:"
+    read -rsp "Cookie: " COOKIE
+    echo
+
+    if [ -z "$COOKIE" ]; then
         echo "[!] Cookie kosong."
         return
     fi
 
-    printf '%s' "$cookie" > "$ACCOUNTS/$pkg.cookie"
-    chmod 600 "$ACCOUNTS/$pkg.cookie"
-    printf '%s' "$username" > "$REJOIN/$pkg.username"
-    chmod 600 "$REJOIN/$pkg.username"
-    unset cookie
+    printf '%s' "$COOKIE" > "$COOKIE_FILE"
+    chmod 600 "$COOKIE_FILE"
 
-    echo "[+] Akun disimpan: $pkg"
-    echo "[*] Konfigurasikan server melalui menu 6."
-}
-
-inject_cookie() {
-    local pkg="$1"
-    local cookie_file="$ACCOUNTS/$pkg.cookie"
-    local db="/data/data/$pkg/app_webview/Default/Cookies"
-    local work sql_db sql_file uid cookie cookie_sql
-    work="$(mktemp -d "$TMP/inject.XXXXXX")" || return 1
-    sql_db="$work/Cookies"
-    sql_file="$work/query.sql"
+    unset COOKIE
 
     echo
-    echo "[*] Memproses $pkg"
+    echo "[+] Akun berhasil disimpan!"
+    echo "    Package: $PKG"
+}
 
-    if ! timeout 15 su -c "am force-stop '$pkg'" >/dev/null 2>&1; then
-        echo "[!] Gagal menghentikan aplikasi atau timeout."
-        rm -rf "$work"
+# ==========================================
+# INJECT COOKIE
+# ==========================================
+
+inject_cookie() {
+    local PKG="$1"
+    local COOKIE_FILE="$ACCOUNTS/$PKG.cookie"
+
+    local DB_PATH="/data/data/$PKG/app_webview/Default/Cookies"
+
+    local WORK
+    WORK=$(mktemp -d "$HOME/roblox_dashboard_tmp.XXXXXX")
+
+    local TMP_DB="$WORK/Cookies"
+    local TMP_SQL="$WORK/query.sql"
+
+    echo
+    echo "================================"
+    echo " Injecting: $PKG"
+    echo "================================"
+
+    # Stop application
+    su -c "am force-stop '$PKG'"
+
+    # Check database
+    if ! su -c "[ -f '$DB_PATH' ]"; then
+        echo "[!] Database tidak ditemukan."
+        echo "[!] Buka Roblox minimal satu kali."
+        rm -rf "$WORK"
         return 1
     fi
-    if ! timeout 15 su -c "[ -f '$db' ]"; then
-        echo "[!] Database tidak ditemukan. Buka Roblox minimal sekali."
-        rm -rf "$work"
-        return 1
-    fi
 
-    uid="$(su -c "stat -c '%u' '/data/data/$pkg'")" || {
-        echo "[!] UID tidak ditemukan."
-        rm -rf "$work"
+    # Get UID
+    local PKG_UID
+    PKG_UID=$(su -c "stat -c '%u' '/data/data/$PKG'") || {
+        rm -rf "$WORK"
         return 1
     }
-    if ! timeout 20 su -c "cp '$db' '$sql_db' && chmod 666 '$sql_db'"; then
-        echo "[!] Gagal menyalin database."
-        rm -rf "$work"
+
+    # Copy database
+    if ! su -c "cp '$DB_PATH' '$TMP_DB' && chmod 666 '$TMP_DB'"; then
+        echo "[!] Gagal mengambil database."
+        rm -rf "$WORK"
         return 1
     fi
 
-    cookie="$(cat "$cookie_file")"
-    cookie_sql="${cookie//\'/\'\'}"
-    unset cookie
+    # Read cookie
+    local COOKIE_VAL
+    COOKIE_VAL=$(tr -d '\r\n' < "$COOKIE_FILE")
 
-    cat > "$sql_file" <<EOF
-.bail on
+    # Escape SQL single quotes
+    local COOKIE_SQL="${COOKIE_VAL//\'/\'\'}"
+
+    # Generate SQL
+    cat > "$TMP_SQL" <<EOF
 .timeout 5000
 DELETE FROM cookies WHERE name='.ROBLOSECURITY';
+
 INSERT INTO cookies (
-creation_utc, top_frame_site_key, host_key, name, value,
-encrypted_value, path, expires_utc, is_secure, is_httponly,
-last_access_utc, has_expires, is_persistent, priority,
-samesite, source_scheme, source_port, is_same_party
-) VALUES (
-13378000000000000, '', '.roblox.com', '.ROBLOSECURITY',
-'$cookie_sql', X'', '/', 13569465600000000, 1, 1,
-13378000000000000, 1, 1, 1, 0, 2, 443, 0
+    creation_utc,
+    top_frame_site_key,
+    host_key,
+    name,
+    value,
+    encrypted_value,
+    path,
+    expires_utc,
+    is_secure,
+    is_httponly,
+    last_access_utc,
+    has_expires,
+    is_persistent,
+    priority,
+    samesite,
+    source_scheme,
+    source_port,
+    is_same_party
+)
+VALUES (
+    $NOW_UTC,
+    '',
+    '.roblox.com',
+    '.ROBLOSECURITY',
+    '$COOKIE_SQL',
+    X'',
+    '/',
+    $EXPIRES_UTC,
+    1,
+    1,
+    $NOW_UTC,
+    1,
+    1,
+    1,
+    0,
+    2,
+    443,
+    0
 );
 EOF
 
-    if ! timeout 20 sqlite3 "$sql_db" < "$sql_file"; then
-        echo "[!] Operasi SQLite gagal."
-        rm -rf "$work"
+    # Execute SQL
+    if ! sqlite3 "$TMP_DB" < "$TMP_SQL"; then
+        echo "[!] SQL gagal dijalankan."
+        rm -rf "$WORK"
         return 1
     fi
 
-    if ! timeout 20 su -c "cp '$sql_db' '$db' &&
-        rm -f '${db}-journal' '${db}-wal' '${db}-shm' &&
-        chown '$uid:$uid' '$db' &&
-        chmod 600 '$db'"; then
+    # Restore database
+    if ! su -c "cp '$TMP_DB' '$DB_PATH' &&
+        rm -f '${DB_PATH}-journal' '${DB_PATH}-wal' '${DB_PATH}-shm' &&
+        chown '$PKG_UID:$PKG_UID' '$DB_PATH' &&
+        chmod 600 '$DB_PATH'"; then
+
         echo "[!] Gagal mengembalikan database."
-        rm -rf "$work"
+        rm -rf "$WORK"
         return 1
     fi
 
-    rm -rf "$work"
-    echo "[+] Inject selesai: $pkg"
+    rm -rf "$WORK"
+
+    echo
+    echo "[+] INJECT SUCCESS!"
+    echo "    Package: $PKG"
+    echo "    UID: $PKG_UID"
+
     return 0
 }
 
+# ==========================================
+# INJECT SELECTED
+# ==========================================
+
 inject_selected() {
-    select_account || return
-    check_root || { echo "[!] Root tidak tersedia."; return; }
+    if ! get_package; then
+        return
+    fi
+
     inject_cookie "$SELECTED_PACKAGE"
 }
 
+# ==========================================
+# INJECT ALL
+# ==========================================
+
 inject_all() {
-    get_accounts
-    [ "${#ACCOUNT_FILES[@]}" -gt 0 ] || { echo "[!] Belum ada akun."; return; }
-    check_root || { echo "[!] Root tidak tersedia."; return; }
-    local f pkg total=0 success=0
-    for f in "${ACCOUNT_FILES[@]}"; do
-        pkg="$(basename "$f" .cookie)"
-        total=$((total+1))
-        if inject_cookie "$pkg"; then success=$((success+1)); fi
-    done
-    echo
-    echo "Selesai: $success/$total berhasil."
-}
-
-remove_account() {
-    select_account || return
-    read -rp "Hapus $SELECTED_PACKAGE? (y/n): " answer
-    if [[ "$answer" == "y" || "$answer" == "Y" ]]; then
-        rm -f "$ACCOUNTS/$SELECTED_PACKAGE.cookie"
-        rm -f "$REJOIN/$SELECTED_PACKAGE.username" \
-              "$REJOIN/$SELECTED_PACKAGE.type" \
-              "$REJOIN/$SELECTED_PACKAGE.placeId" \
-              "$REJOIN/$SELECTED_PACKAGE.serverLink"
-        echo "[+] Akun dihapus dari dashboard."
-    else
-        echo "[*] Dibatalkan."
-    fi
-}
-
-configure_rejoin() {
-    select_account || return
-    local pkg="$SELECTED_PACKAGE" username input code
-    read -rp "Username Roblox [$([ -f "$REJOIN/$pkg.username" ] && cat "$REJOIN/$pkg.username")]: " username
-    if [ -n "$username" ]; then
-        printf '%s' "$username" > "$REJOIN/$pkg.username"
-    fi
-    if [ ! -s "$REJOIN/$pkg.username" ]; then
-        echo "[!] Username diperlukan."
-        return
-    fi
+    local total=0
+    local success=0
 
     echo
-    echo "Masukkan PlaceID (angka) atau Private Server Link."
-    read -rp "> " input
-    if [[ "$input" =~ ^[0-9]+$ ]] && [ "$input" != "0" ]; then
-        printf 'public' > "$REJOIN/$pkg.type"
-        printf '%s' "$input" > "$REJOIN/$pkg.placeId"
-        rm -f "$REJOIN/$pkg.serverLink"
-        echo "[+] Public PlaceID disimpan."
-    elif [[ "$input" == https://www.roblox.com/* ]]; then
-        printf 'private' > "$REJOIN/$pkg.type"
-        printf '%s' "$input" > "$REJOIN/$pkg.serverLink"
-        rm -f "$REJOIN/$pkg.placeId"
-        echo "[+] Private Server Link disimpan."
-    else
-        echo "[!] Input harus PlaceID angka atau link Roblox HTTPS."
-        return
-    fi
-}
+    echo "=== INJECT ALL ACCOUNTS ==="
 
-start_rejoin() {
-    get_accounts
-    [ "${#ACCOUNT_FILES[@]}" -gt 0 ] || { echo "[!] Belum ada akun."; return; }
-    if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
-        echo "[!] Auto Rejoin sudah berjalan."
-        return
-    fi
-    if ! command -v node >/dev/null 2>&1; then
-        echo "[!] Node.js belum terpasang."
-        return
-    fi
-    if [ ! -d "$BASE/node_modules/axios" ]; then
-        echo "[!] Axios belum terpasang. Jalankan npm install --prefix '$BASE' axios"
-        return
-    fi
-    local f pkg missing=0
-    for f in "${ACCOUNT_FILES[@]}"; do
-        pkg="$(basename "$f" .cookie)"
-        if [ ! -s "$REJOIN/$pkg.username" ] || [ ! -s "$REJOIN/$pkg.type" ]; then
-            echo "[!] Konfigurasi belum lengkap: $pkg"
-            missing=1
-        elif [ "$(cat "$REJOIN/$pkg.type")" = "public" ] && [ ! -s "$REJOIN/$pkg.placeId" ]; then
-            echo "[!] PlaceID belum diatur: $pkg"
-            missing=1
-        elif [ "$(cat "$REJOIN/$pkg.type")" = "private" ] && [ ! -s "$REJOIN/$pkg.serverLink" ]; then
-            echo "[!] Private link belum diatur: $pkg"
-            missing=1
+    for file in "$ACCOUNTS"/*.cookie; do
+        [ -f "$file" ] || continue
+
+        PKG="$(basename "$file" .cookie)"
+        total=$((total + 1))
+
+        if inject_cookie "$PKG"; then
+            success=$((success + 1))
         fi
     done
-    [ "$missing" -eq 0 ] || return
 
-    nohup node "$BASE/rejoin.js" "$ACCOUNTS" "$REJOIN" \
-        > "$LOGFILE" 2>&1 &
-    echo $! > "$PIDFILE"
-    echo "[+] Auto Rejoin dimulai. PID: $(cat "$PIDFILE")"
-    echo "[*] Log: $LOGFILE"
+    echo
+    echo "================================"
+    echo " Total   : $total"
+    echo " Success : $success"
+    echo " Failed  : $((total - success))"
+    echo "================================"
 }
 
-stop_rejoin() {
-    if [ ! -f "$PIDFILE" ]; then
-        echo "[!] PID Auto Rejoin tidak ditemukan."
+# ==========================================
+# REMOVE ACCOUNT
+# ==========================================
+
+remove_account() {
+    if ! get_package; then
         return
     fi
-    local pid
-    pid="$(cat "$PIDFILE")"
-    if kill -0 "$pid" 2>/dev/null; then
-        kill "$pid" 2>/dev/null
-        echo "[+] Perintah stop dikirim ke proses $pid."
-    else
-        echo "[!] Proses sudah tidak berjalan."
+
+    read -rp "Hapus $SELECTED_PACKAGE? (y/n): " answer
+
+    if [[ "$answer" == "y" || "$answer" == "Y" ]]; then
+        rm -f "$SELECTED_FILE"
+        echo "[+] Akun dihapus."
     fi
-    rm -f "$PIDFILE"
 }
+
+# ==========================================
+# DASHBOARD
+# ==========================================
 
 dashboard() {
     while true; do
         clear
-        echo "========================================"
-        echo "       ROBLOX MULTI ACCOUNT HUB"
-        echo "========================================"
+
+        echo "======================================"
+        echo "       ROBLOX MULTI-ACCOUNT HUB"
+        echo "======================================"
+
         echo
-        echo " Registered Accounts: $(account_count)"
+        echo " Registered Accounts:"
+        list_accounts
+
         echo
+        echo "======================================"
         echo " [1] Add Roblox Account"
         echo " [2] View Accounts"
         echo " [3] Inject Selected Account"
         echo " [4] Inject All Accounts"
         echo " [5] Remove Account"
-        echo
-        echo " -------- AUTO REJOIN -----------------"
-        echo " [6] Configure Rejoin"
-        echo " [7] Start Auto Rejoin"
-        echo " [8] Stop Auto Rejoin"
-        echo
-        echo " [9] Exit"
-        echo "========================================"
+        echo " [6] Exit"
+        echo "======================================"
+
         read -rp "Select Option: " option
+
         case "$option" in
-            1) add_account; pause ;;
-            2) echo; list_accounts; pause ;;
-            3) inject_selected; pause ;;
-            4) inject_all; pause ;;
-            5) remove_account; pause ;;
-            6) configure_rejoin; pause ;;
-            7) start_rejoin; pause ;;
-            8) stop_rejoin; pause ;;
-            9) exit 0 ;;
-            *) echo "[!] Pilihan tidak valid."; sleep 1 ;;
+            1)
+                add_account
+                pause
+                ;;
+            2)
+                echo
+                list_accounts
+                pause
+                ;;
+            3)
+                check_root && inject_selected
+                pause
+                ;;
+            4)
+                check_root && inject_all
+                pause
+                ;;
+            5)
+                remove_account
+                pause
+                ;;
+            6)
+                echo "Goodbye!"
+                exit 0
+                ;;
+            *)
+                echo "[!] Pilihan tidak valid."
+                sleep 1
+                ;;
         esac
     done
 }
 
-account_count() {
-    get_accounts
-    echo "${#ACCOUNT_FILES[@]}"
-}
+# ==========================================
+# START
+# ==========================================
 
 if ! command -v sqlite3 >/dev/null 2>&1; then
-    echo "[!] Jalankan: pkg install sqlite -y"
+    echo "[!] SQLite belum terinstall."
+    echo "Jalankan: pkg install sqlite"
     exit 1
 fi
 
