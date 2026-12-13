@@ -1,0 +1,247 @@
+const fs = require("fs");
+const path = require("path");
+const axios = require("axios");
+const { execFile } = require("child_process");
+
+const ACCOUNTS_DIR = process.argv[2];
+const REJOIN_DIR = process.argv[3];
+
+const CHECK_INTERVAL = 10000;
+const REJOIN_AFTER = 90000;
+const INITIAL_WAIT_LIMIT = 10 * 60 * 1000;
+
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const read = file => fs.readFileSync(file, "utf8").trim();
+
+function shellQuote(value) {
+  return "'" + String(value).replace(/'/g, "'\\''") + "'";
+}
+
+function runSu(command, timeout = 20000) {
+  return new Promise(resolve => {
+    execFile("su", ["-c", command], { timeout }, (error, stdout, stderr) => {
+      if (error) {
+        resolve({ ok: false, error: error.message, stderr });
+      } else {
+        resolve({ ok: true, stdout, stderr });
+      }
+    });
+  });
+}
+
+function extractCode(link) {
+  try {
+    const url = new URL(link);
+    return url.searchParams.get("code") || link.trim();
+  } catch {
+    return link.trim();
+  }
+}
+
+async function usernameToUserId(username) {
+  try {
+    const response = await axios.post(
+      "https://users.roblox.com/v1/usernames/users",
+      { usernames: [username], excludeBannedUsers: false },
+      { timeout: 15000 }
+    );
+    return response.data.data?.[0]?.id || null;
+  } catch (error) {
+    console.log(`[ERROR] Lookup username ${username}: ${error.message}`);
+    return null;
+  }
+}
+
+async function getPresence(userId) {
+  try {
+    const response = await axios.post(
+      "https://presence.roblox.com/v1/presence/users",
+      { userIds: [userId] },
+      { timeout: 10000 }
+    );
+    return response.data.userPresences?.[0] || null;
+  } catch (error) {
+    console.log(`[${userId}] Presence error: ${error.message}`);
+    return null;
+  }
+}
+
+function loadAccounts() {
+  if (!fs.existsSync(ACCOUNTS_DIR) || !fs.existsSync(REJOIN_DIR)) {
+    throw new Error("Folder akun atau konfigurasi tidak ditemukan.");
+  }
+
+  const files = fs.readdirSync(ACCOUNTS_DIR)
+    .filter(name => name.endsWith(".cookie"))
+    .sort();
+
+  return files.map(file => {
+    const pkg = file.slice(0, -7);
+    const username = read(path.join(REJOIN_DIR, `${pkg}.username`));
+    const type = read(path.join(REJOIN_DIR, `${pkg}.type`));
+
+    if (!/^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)+$/.test(pkg)) {
+      throw new Error(`Package tidak valid: ${pkg}`);
+    }
+
+    if (type === "public") {
+      const placeId = read(path.join(REJOIN_DIR, `${pkg}.placeId`));
+      if (!/^\d+$/.test(placeId)) throw new Error(`PlaceID tidak valid: ${pkg}`);
+      return {
+        package: pkg, username, serverType: "public",
+        placeId, userId: null, offlineSince: null,
+        lastStatus: null, rejoining: false
+      };
+    }
+
+    if (type === "private") {
+      const serverLink = read(path.join(REJOIN_DIR, `${pkg}.serverLink`));
+      const serverCode = extractCode(serverLink);
+      if (!serverCode) throw new Error(`Private server code kosong: ${pkg}`);
+      return {
+        package: pkg, username, serverType: "private",
+        serverCode, userId: null, offlineSince: null,
+        lastStatus: null, rejoining: false
+      };
+    }
+
+    throw new Error(`Jenis server tidak valid: ${pkg}`);
+  });
+}
+
+async function openRoblox(account) {
+  console.log(`\n[${account.username}] Restart Roblox`);
+
+  const stop = await runSu(`am force-stop ${shellQuote(account.package)}`);
+  if (!stop.ok) {
+    console.log(`[${account.username}] Force-stop gagal: ${stop.error}`);
+  }
+
+  await sleep(3000);
+
+  let url;
+  if (account.serverType === "public") {
+    url = `https://www.roblox.com/games/start?placeId=${account.placeId}`;
+  } else {
+    url = `https://www.roblox.com/share?code=${encodeURIComponent(account.serverCode)}&type=Server`;
+  }
+
+  const command =
+    `am start -a android.intent.action.VIEW -d ${shellQuote(url)} -p ${shellQuote(account.package)}`;
+
+  const result = await runSu(command);
+  if (!result.ok) {
+    console.log(`[${account.username}] Launch error: ${result.error}`);
+    return false;
+  }
+
+  console.log(`[${account.username}] Launch command dikirim.`);
+  return true;
+}
+
+async function waitUntilInGame(account) {
+  console.log(`[${account.username}] Menunggu sampai masuk game...`);
+  const started = Date.now();
+
+  while (Date.now() - started < INITIAL_WAIT_LIMIT) {
+    await sleep(CHECK_INTERVAL);
+    const presence = await getPresence(account.userId);
+
+    if (!presence) {
+      console.log(`[${account.username}] Presence belum tersedia; mencoba lagi.`);
+      continue;
+    }
+
+    const status = presence.userPresenceType;
+    console.log(`[${account.username}] Presence: ${status}`);
+
+    if (status === 2) {
+      console.log(`[${account.username}] Berhasil masuk game.`);
+      account.offlineSince = null;
+      account.lastStatus = 2;
+      return true;
+    }
+  }
+
+  console.log(`[${account.username}] Batas tunggu awal tercapai; lanjut ke akun berikutnya.`);
+  return false;
+}
+
+async function monitorOne(account) {
+  if (account.rejoining) return;
+
+  const presence = await getPresence(account.userId);
+  if (!presence) return;
+
+  const status = presence.userPresenceType;
+  const now = Date.now();
+
+  if (status === 2) {
+    if (account.lastStatus !== 2) {
+      console.log(`[${account.username}] In Game`);
+    }
+    account.offlineSince = null;
+    account.lastStatus = 2;
+    return;
+  }
+
+  if (account.lastStatus !== status) {
+    console.log(`[${account.username}] Status ${status}`);
+    account.lastStatus = status;
+  }
+
+  if (account.offlineSince === null) {
+    account.offlineSince = now;
+    return;
+  }
+
+  if (now - account.offlineSince >= REJOIN_AFTER) {
+    account.rejoining = true;
+    console.log(`[${account.username}] Offline 90 detik. Rejoin...`);
+    const launched = await openRoblox(account);
+    account.offlineSince = Date.now();
+    account.rejoining = false;
+    if (!launched) console.log(`[${account.username}] Rejoin gagal; akan dicoba lagi setelah interval berikutnya.`);
+  }
+}
+
+async function main() {
+  const accounts = loadAccounts();
+  if (!accounts.length) throw new Error("Tidak ada akun terdaftar.");
+
+  console.log(`Memuat ${accounts.length} akun.`);
+
+  for (const account of accounts) {
+    console.log("\n========================================");
+    console.log(`AKUN: ${account.username}`);
+    console.log(`PACKAGE: ${account.package}`);
+    console.log(`SERVER: ${account.serverType.toUpperCase()}`);
+
+    account.userId = await usernameToUserId(account.username);
+    if (!account.userId) {
+      console.log(`[${account.username}] UserID tidak ditemukan; akun dilewati.`);
+      continue;
+    }
+
+    const launched = await openRoblox(account);
+    if (launched) await waitUntilInGame(account);
+  }
+
+  console.log("\nSemua akun sudah diproses. Monitoring dimulai.");
+
+  const validAccounts = accounts.filter(account => account.userId);
+  setInterval(async () => {
+    for (const account of validAccounts) {
+      try {
+        await monitorOne(account);
+      } catch (error) {
+        console.log(`[${account.username}] Monitor error: ${error.message}`);
+      }
+    }
+  }, CHECK_INTERVAL);
+}
+
+main().catch(error => {
+  console.error(`[FATAL] ${error.message}`);
+  process.exit(1);
+});
