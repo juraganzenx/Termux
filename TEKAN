@@ -57,7 +57,7 @@ async function main() {
   while (!berhenti) {
     const pos = cari();
     if (!pos) {
-      await tidur(10000); // jeda saat memantau
+      await tidur(500); // jeda saat memantau
       continue;
     }
 
