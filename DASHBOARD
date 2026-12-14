@@ -1,387 +1,571 @@
+#!/usr/bin/env node
+// ROBLOX HUB V2 - panel web (diatur dari PC) (Termux + root, Node 18+)
 
-#!/data/data/com.termux/files/usr/bin/bash
+const fs = require("fs");
+const path = require("path");
+const readline = require("readline");
+const { execFileSync } = require("child_process");
 
-# ==========================================
-#       ROBLOX MULTI-ACCOUNT DASHBOARD
-# ==========================================
+const BASE = path.join(process.env.HOME, ".roblox_dashboard");
+const CONFIG = path.join(BASE, "config.json");
 
-BASE="$HOME/.roblox_dashboard"
-ACCOUNTS="$BASE/accounts"
+// Urutan slot: akun 1 = clienu, akun 2 = clienv, dst
+const PACKAGES = [..."uvwxyzsrqp"].map(c => "com.roblox.clien" + c);
 
-mkdir -p "$ACCOUNTS"
-chmod 700 "$BASE" "$ACCOUNTS"
+const CHECK_INTERVAL = 10000;  // jeda cek status
+const REJOIN_AFTER = 90000;    // rejoin jika keluar game selama ini
+const JOIN_TIMEOUT = 150000;   // batas tunggu masuk game
 
-# Chrome cookie timestamps
-EXPIRES_UTC=13569465600000000
-NOW_UTC=13378000000000000
+const sleep = ms => new Promise(r => setTimeout(r, ms));
 
-# ==========================================
-# UTILITIES
-# ==========================================
-
-pause() {
-    echo
-    read -rp "Tekan ENTER untuk kembali..."
+// ---------- CONFIG ----------
+function load() {
+    try {
+        return JSON.parse(fs.readFileSync(CONFIG, "utf8"));
+    } catch (e) {
+        if (e.code !== "ENOENT") {
+            console.log("[!] config.json rusak: " + e.message);
+            process.exit(1);
+        }
+        return { accounts: [], server: null };
+    }
 }
 
-check_root() {
-    if ! su -c id >/dev/null 2>&1; then
-        echo "[!] Root tidak tersedia!"
-        return 1
-    fi
-    return 0
+function save(cfg) {
+    fs.mkdirSync(BASE, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(CONFIG, JSON.stringify(cfg, null, 2), { mode: 0o600 });
 }
 
-valid_package() {
-    [[ "$1" =~ ^[a-zA-Z0-9_]+(\.[a-zA-Z0-9_]+)+$ ]]
+// ---------- ROBLOX API ----------
+async function api(url, cookie, body) {
+    const headers = { Cookie: ".ROBLOSECURITY=" + cookie };
+    if (body) headers["Content-Type"] = "application/json";
+    const opt = () => ({
+        method: body ? "POST" : "GET",
+        headers,
+        body: body && JSON.stringify(body),
+        signal: AbortSignal.timeout(10000)
+    });
+
+    let res = await fetch(url, opt());
+    const token = res.headers.get("x-csrf-token");
+    if (res.status === 403 && token) {
+        headers["x-csrf-token"] = token;
+        res = await fetch(url, opt());
+    }
+    if (!res.ok) throw Object.assign(new Error("HTTP " + res.status), { status: res.status });
+    return res.json();
 }
 
-list_accounts() {
-    local count=0
+const whoami = cookie => api("https://users.roblox.com/v1/users/authenticated", cookie);
 
-    for file in "$ACCOUNTS"/*.cookie; do
-        [ -f "$file" ] || continue
-        count=$((count + 1))
-        echo " [$count] $(basename "$file" .cookie)"
-    done
-
-    if [ "$count" -eq 0 ]; then
-        echo " Belum ada akun."
-    fi
+async function inGame(acc) {
+    try {
+        const data = await api("https://presence.roblox.com/v1/presence/users",
+            acc.cookie, { userIds: [acc.userId] });
+        const p = data.userPresences?.[0];
+        return p ? p.userPresenceType === 2 : null;
+    } catch (e) {
+        console.log(`[${acc.username}] Gagal cek status: ${e.message}`);
+        return null;
+    }
 }
 
-get_package() {
-    local files=()
-    local i=1
+// ---------- ROOT ----------
+const su = cmd => execFileSync("su", ["-c", cmd], { stdio: "pipe", maxBuffer: 10 * 1024 * 1024 }).toString().trim();
 
-    for file in "$ACCOUNTS"/*.cookie; do
-        [ -f "$file" ] || continue
-        files+=("$file")
-    done
-
-    if [ ${#files[@]} -eq 0 ]; then
-        echo "[!] Belum ada akun!"
-        return 1
-    fi
-
-    echo
-    list_accounts
-    echo
-
-    read -rp "Pilih nomor akun: " choice
-
-    if ! [[ "$choice" =~ ^[0-9]+$ ]] ||
-       [ "$choice" -lt 1 ] ||
-       [ "$choice" -gt ${#files[@]} ]; then
-        echo "[!] Pilihan tidak valid."
-        return 1
-    fi
-
-    SELECTED_FILE="${files[$((choice - 1))]}"
-    SELECTED_PACKAGE="$(basename "$SELECTED_FILE" .cookie)"
-
-    return 0
+function ready() {
+    try { su("id"); } catch { console.log("[!] Root tidak tersedia."); return false; }
+    try { execFileSync("sqlite3", ["-version"], { stdio: "pipe" }); }
+    catch { console.log("[!] SQLite belum ada. Jalankan: pkg install sqlite"); return false; }
+    return true;
 }
 
-# ==========================================
-# ADD ACCOUNT
-# ==========================================
+// ---------- INJECT ----------
+function inject(acc) {
+    const db = `/data/data/${acc.package}/app_webview/Default/Cookies`;
+    const work = fs.mkdtempSync(path.join(process.env.HOME, "rbx_tmp."));
+    const tmp = path.join(work, "Cookies");
 
-add_account() {
-    echo
-    echo "=== ADD ROBLOX ACCOUNT ==="
+    try {
+        su(`am force-stop ${acc.package}`);
+        try { su(`[ -f '${db}' ]`); }
+        catch { throw new Error("database tidak ada, buka Roblox ini minimal sekali"); }
 
-    read -rp "Package name: " PKG
+        const uid = su(`stat -c %u /data/data/${acc.package}`);
+        su(`cp '${db}' '${tmp}' && chmod 666 '${tmp}'`);
 
-    if ! valid_package "$PKG"; then
-        echo "[!] Package name tidak valid."
-        return
-    fi
+        // Waktu format Chrome (mikrodetik sejak 1601)
+        const now = (BigInt(Date.now()) + 11644473600000n) * 1000n;
+        const expires = now + 31536000000000n; // +1 tahun
+        const value = acc.cookie.replace(/'/g, "''");
 
-    COOKIE_FILE="$ACCOUNTS/$PKG.cookie"
+        const sql = `.timeout 5000
+BEGIN;
+DELETE FROM cookies WHERE name='.ROBLOSECURITY';
+INSERT INTO cookies (creation_utc, top_frame_site_key, host_key, name, value,
+  encrypted_value, path, expires_utc, is_secure, is_httponly, last_access_utc,
+  has_expires, is_persistent, priority, samesite, source_scheme, source_port, is_same_party)
+VALUES (${now}, '', '.roblox.com', '.ROBLOSECURITY', '${value}',
+  X'', '/', ${expires}, 1, 1, ${now}, 1, 1, 1, 0, 2, 443, 0);
+COMMIT;
+`;
+        execFileSync("sqlite3", ["-bail", tmp], { input: sql, stdio: "pipe" });
 
-    if [ -f "$COOKIE_FILE" ]; then
-        read -rp "Akun sudah ada. Update cookie? (y/n): " answer
-        [[ "$answer" == "y" || "$answer" == "Y" ]] || return
-    fi
+        su(`cp '${tmp}' '${db}' && rm -f '${db}-journal' '${db}-wal' '${db}-shm' && ` +
+           `chown ${uid}:${uid} '${db}' && chmod 600 '${db}'`);
 
-    echo
-    echo "Masukkan cookie .ROBLOSECURITY:"
-    read -rsp "Cookie: " COOKIE
-    echo
-
-    if [ -z "$COOKIE" ]; then
-        echo "[!] Cookie kosong."
-        return
-    fi
-
-    printf '%s' "$COOKIE" > "$COOKIE_FILE"
-    chmod 600 "$COOKIE_FILE"
-
-    unset COOKIE
-
-    echo
-    echo "[+] Akun berhasil disimpan!"
-    echo "    Package: $PKG"
+        console.log(`[+] Inject sukses: ${acc.username} -> ${acc.package}`);
+        return true;
+    } catch (e) {
+        // Jangan cetak perintah/SQL supaya cookie tidak bocor ke layar
+        const detail = e.stderr?.toString().trim() || e.message;
+        console.log(`[!] Inject gagal (${acc.username}): ${detail.split("\n")[0]}`);
+        return false;
+    } finally {
+        fs.rmSync(work, { recursive: true, force: true });
+    }
 }
 
-# ==========================================
-# INJECT COOKIE
-# ==========================================
+// ---------- GRID ----------
+function screenSize() {
+    // cur= mengikuti rotasi layar saat ini
+    const m = su("dumpsys window displays").match(/cur=(\d+)x(\d+)/)
+        || su("wm size").match(/(\d+)x(\d+)/);
+    return [Number(m[1]), Number(m[2])];
+}
 
-inject_cookie() {
-    local PKG="$1"
-    local COOKIE_FILE="$ACCOUNTS/$PKG.cookie"
+// Posisi jendela disimpan clone (App Cloner) di preferences.
+// Ditulis saat Roblox mati, sebelum dibuka lagi.
+function arrange(acc) {
+    const file = `/data/data/${acc.package}/shared_prefs/${acc.package}_preferences.xml`;
+    let work;
+    try {
+        const [w, h] = screenSize();
+        const cols = Math.ceil(Math.sqrt(acc.total));
+        const rows = Math.ceil(acc.total / cols);
+        const cw = Math.floor(w / cols);
+        const ch = Math.floor(h / rows);
+        const x = (acc.slot % cols) * cw;
+        const y = Math.floor(acc.slot / cols) * ch;
+        const pos = { left: x, top: y, right: x + cw, bottom: y + ch };
 
-    local DB_PATH="/data/data/$PKG/app_webview/Default/Cookies"
+        let xml = su(`cat '${file}'`);
+        for (const [side, value] of Object.entries(pos)) {
+            const re = new RegExp(`(name="app_cloner_current_window_${side}" value=")-?\\d+(")`);
+            if (!re.test(xml)) {
+                return console.log(`[${acc.username}] Setelan jendela belum ada. Buka dan geser jendelanya sekali.`);
+            }
+            xml = xml.replace(re, `$1${value}$2`);
+        }
 
-    local WORK
-    WORK=$(mktemp -d "$HOME/roblox_dashboard_tmp.XXXXXX")
+        work = fs.mkdtempSync(path.join(process.env.HOME, "rbx_tmp."));
+        const tmp = path.join(work, "prefs.xml");
+        fs.writeFileSync(tmp, xml + "\n", { mode: 0o600 });
+        // cat > menjaga pemilik dan izin file asli
+        su(`cat '${tmp}' > '${file}'`);
+    } catch (e) {
+        const detail = e.stderr?.toString().trim() || e.message;
+        console.log(`[${acc.username}] Gagal rapikan: ${detail.split("\n")[0]}`);
+    } finally {
+        if (work) fs.rmSync(work, { recursive: true, force: true });
+    }
+}
 
-    local TMP_DB="$WORK/Cookies"
-    local TMP_SQL="$WORK/query.sql"
+const PORT = 3000;
 
-    echo
-    echo "================================"
-    echo " Injecting: $PKG"
-    echo "================================"
+function setStatus(acc, status) {
+    if (acc.status !== status) acc.since = Date.now();
+    acc.status = status;
+}
 
-    # Stop application
-    su -c "am force-stop '$PKG'"
+let publicLink = "";
 
-    # Check database
-    if ! su -c "[ -f '$DB_PATH' ]"; then
-        echo "[!] Database tidak ditemukan."
-        echo "[!] Buka Roblox minimal satu kali."
-        rm -rf "$WORK"
-        return 1
-    fi
+// Jalankan cloudflared dari sini, jadi cukup satu sesi Termux
+function tunnel(key) {
+    const child = require("child_process").spawn("cloudflared",
+        ["tunnel", "--url", `http://127.0.0.1:${PORT}`], { stdio: ["ignore", "ignore", "pipe"] });
+    process.on("exit", () => child.kill());
+    child.on("error", () => console.log("[WARN] Link PC tidak aktif. Jalankan: pkg install cloudflared"));
+    child.stderr.on("data", data => {
+        if (String(data).includes("status 429")) {
+            console.log("[WARN] Link PC ditolak (429, terlalu sering). Coba lagi nanti.");
+        }
+        const url = String(data).match(/https:\/\/(?!api\.)[a-z0-9-]+\.trycloudflare\.com/)?.[0];
+        if (url && !publicLink) {
+            publicLink = `${url}/?key=${key}`;
+            console.log(`\nLink PC: ${publicLink}\n`);
+        }
+    });
+}
 
-    # Get UID
-    local PKG_UID
-    PKG_UID=$(su -c "stat -c '%u' '/data/data/$PKG'") || {
-        rm -rf "$WORK"
-        return 1
+function parseServerLink(text) {
+    try {
+        const url = new URL(text);
+        if (!/(^|\.)roblox\.com$/.test(url.hostname)) return null;
+        const safe = v => v && /^[\w-]+$/.test(v) ? v : null;
+
+        const share = safe(url.searchParams.get("code"));
+        if (share) return `https://www.roblox.com/share?code=${share}&type=Server`;
+
+        const linkCode = safe(url.searchParams.get("privateServerLinkCode"));
+        const place = url.pathname.match(/\/games\/(\d+)/)?.[1];
+        if (linkCode && place) return `roblox://placeId=${place}&linkCode=${linkCode}`;
+    } catch {}
+    return null;
+}
+
+async function launch(acc, link, id) {
+    console.log(`\n[${acc.username}] Membuka Roblox...`);
+    setStatus(acc, "Membuka");
+    acc.captcha = false;
+    try {
+        su(`am force-stop ${acc.package}`);
+        await sleep(3000);
+        arrange(acc);
+        su(`am start -a android.intent.action.VIEW -d '${link}' -p ${acc.package}`);
+    } catch (e) {
+        console.log(`[${acc.username}] Gagal launch.`);
+        return;
     }
 
-    # Copy database
-    if ! su -c "cp '$DB_PATH' '$TMP_DB' && chmod 666 '$TMP_DB'"; then
-        echo "[!] Gagal mengambil database."
-        rm -rf "$WORK"
-        return 1
-    fi
-
-    # Read cookie
-    local COOKIE_VAL
-    COOKIE_VAL=$(tr -d '\r\n' < "$COOKIE_FILE")
-
-    # Escape SQL single quotes
-    local COOKIE_SQL="${COOKIE_VAL//\'/\'\'}"
-
-    # Generate SQL
-    cat > "$TMP_SQL" <<EOF
-.timeout 5000
-DELETE FROM cookies WHERE name='.ROBLOSECURITY';
-
-INSERT INTO cookies (
-    creation_utc,
-    top_frame_site_key,
-    host_key,
-    name,
-    value,
-    encrypted_value,
-    path,
-    expires_utc,
-    is_secure,
-    is_httponly,
-    last_access_utc,
-    has_expires,
-    is_persistent,
-    priority,
-    samesite,
-    source_scheme,
-    source_port,
-    is_same_party
-)
-VALUES (
-    $NOW_UTC,
-    '',
-    '.roblox.com',
-    '.ROBLOSECURITY',
-    '$COOKIE_SQL',
-    X'',
-    '/',
-    $EXPIRES_UTC,
-    1,
-    1,
-    $NOW_UTC,
-    1,
-    1,
-    1,
-    0,
-    2,
-    443,
-    0
-);
-EOF
-
-    # Execute SQL
-    if ! sqlite3 "$TMP_DB" < "$TMP_SQL"; then
-        echo "[!] SQL gagal dijalankan."
-        rm -rf "$WORK"
-        return 1
-    fi
-
-    # Restore database
-    if ! su -c "cp '$TMP_DB' '$DB_PATH' &&
-        rm -f '${DB_PATH}-journal' '${DB_PATH}-wal' '${DB_PATH}-shm' &&
-        chown '$PKG_UID:$PKG_UID' '$DB_PATH' &&
-        chmod 600 '$DB_PATH'"; then
-
-        echo "[!] Gagal mengembalikan database."
-        rm -rf "$WORK"
-        return 1
-    fi
-
-    rm -rf "$WORK"
-
-    echo
-    echo "[+] INJECT SUCCESS!"
-    echo "    Package: $PKG"
-    echo "    UID: $PKG_UID"
-
-    return 0
+    const end = Date.now() + JOIN_TIMEOUT;
+    while (Date.now() < end && id === run) {
+        await sleep(CHECK_INTERVAL);
+        await scan([acc]);
+        if (!acc.captcha && await inGame(acc)) {
+            setStatus(acc, "In game");
+            return console.log(`[${acc.username}] ✅ Masuk game`);
+        }
+    }
+    if (id !== run) return;
+    acc.needsCheck = true;
+    setStatus(acc, "Perlu dicek");
+    if (!acc.captcha) notify(`⚠️ ${acc.username} belum masuk game, mungkin ada captcha. Cek Redfinger.`);
+    console.log(`\x07[${acc.username}] ⚠️ Perlu dicek manual, jendela dibiarkan terbuka.`);
 }
 
-# ==========================================
-# INJECT SELECTED
-# ==========================================
 
-inject_selected() {
-    if ! get_package; then
-        return
-    fi
+// ---------- LOG ----------
+const logs = [];
+const print = console.log;
+console.log = (...a) => {
+    print(...a);
+    logs.push(a.join(" ").replace(/\x07/g, "").replace(/key=\w+/, "key=***").trim());
+    if (logs.length > 30) logs.shift();
+};
 
-    inject_cookie "$SELECTED_PACKAGE"
+// ---------- NOTIF DISCORD ----------
+async function notify(text) {
+    const url = load().webhook;
+    if (!url) return false;
+    try {
+        const res = await fetch(url, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ content: text }),
+            signal: AbortSignal.timeout(10000)
+        });
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        return true;
+    } catch (e) {
+        console.log("[WARN] Notif gagal: " + e.message);
+        return false;
+    }
 }
 
-# ==========================================
-# INJECT ALL
-# ==========================================
-
-inject_all() {
-    local total=0
-    local success=0
-
-    echo
-    echo "=== INJECT ALL ACCOUNTS ==="
-
-    for file in "$ACCOUNTS"/*.cookie; do
-        [ -f "$file" ] || continue
-
-        PKG="$(basename "$file" .cookie)"
-        total=$((total + 1))
-
-        if inject_cookie "$PKG"; then
-            success=$((success + 1))
-        fi
-    done
-
-    echo
-    echo "================================"
-    echo " Total   : $total"
-    echo " Success : $success"
-    echo " Failed  : $((total - success))"
-    echo "================================"
+async function setWebhook(value) {
+    const url = String(value || "").trim();
+    if (url && !/^https:\/\/(ptb\.|canary\.)?discord(app)?\.com\/api\/webhooks\/\d+\/[\w-]+$/.test(url)) {
+        throw new Error("Itu bukan link webhook Discord.");
+    }
+    const cfg = load();
+    cfg.webhook = url;
+    save(cfg);
+    if (!url) return "Notif dimatikan.";
+    return (await notify("✅ Notif Roblox Hub aktif.")) ? "Notif aktif, cek Discord." : "Disimpan, tapi tes gagal.";
 }
 
-# ==========================================
-# REMOVE ACCOUNT
-# ==========================================
+// ---------- CEK LAYAR ----------
+const CAPTCHA = /press\s+and\s+hold|confirm\s+you.?re\s+human/i;
+let ocrWarned = false;
 
-remove_account() {
-    if ! get_package; then
-        return
-    fi
+async function scan(accounts) {
+    let work;
+    try {
+        work = fs.mkdtempSync(path.join(process.env.HOME, "rbx_tmp."));
+        const shot = path.join(work, "screen.png");
+        su(`screencap -p '${shot}' && chmod 644 '${shot}'`);
+        const [w, h] = screenSize();
 
-    read -rp "Hapus $SELECTED_PACKAGE? (y/n): " answer
+        for (const acc of accounts) {
+            // Potong sesuai posisi jendela akun di grid
+            const cols = Math.ceil(Math.sqrt(acc.total));
+            const cw = Math.floor(w / cols);
+            const ch = Math.floor(h / Math.ceil(acc.total / cols));
+            const crop = path.join(work, "crop.png");
+            execFileSync("magick", [shot, "-crop",
+                `${cw}x${ch}+${(acc.slot % cols) * cw}+${Math.floor(acc.slot / cols) * ch}`,
+                "+repage", crop], { stdio: "pipe" });
+            execFileSync("magick", [crop, "-resize", "200%", "-colorspace", "Gray", crop], { stdio: "pipe" });
+            const text = execFileSync("tesseract", [crop, "stdout"], { stdio: "pipe" }).toString();
 
-    if [[ "$answer" == "y" || "$answer" == "Y" ]]; then
-        rm -f "$SELECTED_FILE"
-        echo "[+] Akun dihapus."
-    fi
+            const found = CAPTCHA.test(text);
+            if (found && !acc.captcha) {
+                console.log(`[${acc.username}] ⚠️ Terlihat "Press and hold"`);
+                setStatus(acc, "Perlu dicek");
+                await notify(`⚠️ ${acc.username} kena "Press and hold". Cek Redfinger.`);
+            }
+            if (!found && acc.captcha) acc.offlineSince = null;
+            acc.captcha = found;
+        }
+    } catch (e) {
+        if (!ocrWarned) console.log("[WARN] Cek layar tidak jalan. Jalankan: pkg install tesseract imagemagick");
+        ocrWarned = true;
+    } finally {
+        if (work) fs.rmSync(work, { recursive: true, force: true });
+    }
 }
 
-# ==========================================
-# DASHBOARD
-# ==========================================
+// ---------- MULAI / STOP ----------
+let run = 0;          // berubah setiap Mulai/Stop
+let running = false;
+let active = [];
 
-dashboard() {
-    while true; do
-        clear
+async function start() {
+    const cfg = load();
+    if (!cfg.accounts.length) throw new Error("Akun belum diisi.");
+    if (!cfg.server) throw new Error("Place ID / link PS belum diisi.");
+    if (!ready()) throw new Error("Root atau SQLite tidak tersedia.");
+    const id = ++run;
+    running = true;
+    active = [];
 
-        echo "======================================"
-        echo "       ROBLOX MULTI-ACCOUNT HUB"
-        echo "======================================"
+    const list = [];
+    for (const acc of cfg.accounts) {
+        try { await whoami(acc.cookie); }
+        catch (e) {
+            if (e.status === 401) { console.log(`[WARN] Cookie ${acc.username} mati, dilewati.`); continue; }
+        }
+        if (id !== run) return;
+        if (!acc.injected) { acc.injected = inject(acc); save(cfg); }
+        if (acc.injected) list.push(acc);
+    }
+    list.forEach((acc, i) => Object.assign(acc, { slot: i, total: list.length }));
+    active = list;
+    if (!list.length) { running = false; return console.log("[!] Tidak ada akun yang bisa dijalankan."); }
 
-        echo
-        echo " Registered Accounts:"
-        list_accounts
-
-        echo
-        echo "======================================"
-        echo " [1] Add Roblox Account"
-        echo " [2] View Accounts"
-        echo " [3] Inject Selected Account"
-        echo " [4] Inject All Accounts"
-        echo " [5] Remove Account"
-        echo " [6] Exit"
-        echo "======================================"
-
-        read -rp "Select Option: " option
-
-        case "$option" in
-            1)
-                add_account
-                pause
-                ;;
-            2)
-                echo
-                list_accounts
-                pause
-                ;;
-            3)
-                check_root && inject_selected
-                pause
-                ;;
-            4)
-                check_root && inject_all
-                pause
-                ;;
-            5)
-                remove_account
-                pause
-                ;;
-            6)
-                echo "Goodbye!"
-                exit 0
-                ;;
-            *)
-                echo "[!] Pilihan tidak valid."
-                sleep 1
-                ;;
-        esac
-    done
+    for (const acc of list) {
+        if (id !== run) return;
+        await launch(acc, cfg.server.link, id);
+    }
+    if (id !== run) return;
+    console.log("Monitoring berjalan, cek tiap 10 detik.");
+    while (id === run) {
+        await sleep(CHECK_INTERVAL);
+        await scan(list);
+        for (const acc of list) {
+            if (id !== run) return;
+            const status = await inGame(acc);
+            if (status === null) continue;
+            acc.checked = Date.now();
+            if (acc.captcha) {
+                setStatus(acc, "Perlu dicek");
+                continue;
+            }
+            if (acc.wasInGame !== status) {
+                console.log(`[${acc.username}] ${status ? "Di dalam game" : "Keluar dari game, rejoin jika 90 detik belum kembali"}`);
+                acc.wasInGame = status;
+            }
+            if (status) {
+                setStatus(acc, "In game");
+                acc.offlineSince = null;
+                acc.needsCheck = false;
+                continue;
+            }
+            if (acc.needsCheck) continue;
+            setStatus(acc, "Di luar game");
+            acc.offlineSince ||= Date.now();
+            if (Date.now() - acc.offlineSince >= REJOIN_AFTER) {
+                acc.rejoins = (acc.rejoins || 0) + 1;
+                await launch(acc, cfg.server.link, id);
+                acc.offlineSince = null;
+            }
+        }
+    }
 }
 
-# ==========================================
-# START
-# ==========================================
+function stop() {
+    run++;
+    running = false;
+    console.log("Dihentikan.");
+}
 
-if ! command -v sqlite3 >/dev/null 2>&1; then
-    echo "[!] SQLite belum terinstall."
-    echo "Jalankan: pkg install sqlite"
-    exit 1
-fi
+// ---------- AKSI DARI PANEL ----------
+async function addAccounts(text) {
+    const lines = String(text).split(/\r?\n/).map(l => l.trim()
+        .replace(/^\.ROBLOSECURITY=/, "").replace(/^["']|["';]+$/g, "")).filter(Boolean);
+    if (!lines.length) throw new Error("Paste cookie dulu.");
 
-dashboard
+    const cfg = load();
+    const changed = [];
+    for (const [i, cookie] of lines.entries()) {
+        let user;
+        try { user = await whoami(cookie); }
+        catch (e) { throw new Error(`Cookie baris ${i + 1} gagal dicek (${e.message}). Tidak ada yang disimpan.`); }
+        let acc = cfg.accounts.find(a => a.userId === user.id);
+        if (!acc) {
+            // Pakai package kosong pertama, akun lain tidak bergeser
+            const pkg = PACKAGES.find(p => !cfg.accounts.some(a => a.package === p));
+            if (!pkg) throw new Error("Semua package sudah terpakai. Tidak ada yang disimpan.");
+            acc = { package: pkg };
+            cfg.accounts.push(acc);
+        }
+        Object.assign(acc, { username: user.name, userId: user.id, cookie, injected: false });
+        changed.push(acc);
+    }
+    cfg.accounts.sort((a, b) => PACKAGES.indexOf(a.package) - PACKAGES.indexOf(b.package));
+    if (ready()) for (const acc of changed) acc.injected = inject(acc);
+    save(cfg);
+    return `${changed.length} akun disimpan.`;
+}
+
+function removeAccount(userId) {
+    const cfg = load();
+    cfg.accounts = cfg.accounts.filter(a => a.userId !== userId);
+    save(cfg);
+    return "Akun dihapus dari daftar.";
+}
+
+// Jenis server dikenali otomatis dari isinya
+function setServer({ value }) {
+    let text = String(value || "").trim();
+    if (/^(www\.)?roblox\.com\//i.test(text)) text = "https://" + text;
+    let type = "private";
+    let link = parseServerLink(text);
+    if (!link) {
+        const id = text.match(/^(\d+)$/)?.[1]
+            || text.match(/^https:\/\/(?:www\.|web\.)?roblox\.com\/(?:[a-z-]+\/)?games\/(\d+)/i)?.[1];
+        if (!id) throw new Error("Isi Place ID, link game, atau link private server.");
+        type = "public";
+        link = `https://www.roblox.com/games/start?placeId=${id}`;
+    }
+    const cfg = load();
+    cfg.server = { type, link };
+    save(cfg);
+    return `Server ${type} disimpan.`;
+}
+
+let busy = false;
+async function action(name, body) {
+    if (name === "stop") { stop(); return "Dihentikan."; }
+    if (name === "webhook") return setWebhook(body.value);
+    if (running) throw new Error("Stop dulu sebelum mengubah atau memulai.");
+    if (busy) throw new Error("Masih memproses, tunggu sebentar.");
+    busy = true;
+    try {
+        if (name === "accounts") return await addAccounts(body.text);
+        if (name === "server") return setServer(body);
+        if (name === "remove") return removeAccount(body.userId);
+        if (name === "start") {
+            start().catch(e => { running = false; console.log("[!] " + e.message); });
+            return "Memulai...";
+        }
+        throw new Error("Aksi tidak dikenal.");
+    } finally { busy = false; }
+}
+
+function state() {
+    const cfg = load();
+    return {
+        running,
+        server: cfg.server?.type || "belum diisi",
+        logs,
+        accounts: cfg.accounts.map(c => {
+            const a = active.find(x => x.userId === c.userId) || {};
+            return { id: c.userId, name: c.username, status: running ? a.status || "Menunggu" : "Berhenti", rejoins: a.rejoins || 0,
+                checked: a.checked ? Math.round((Date.now() - a.checked) / 1000) : null };
+        })
+    };
+}
+
+// ---------- HALAMAN ----------
+const PAGE = `<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><title>Roblox Hub V2</title>
+<style>body{font-family:sans-serif;background:#111;color:#eee;max-width:640px;margin:auto;padding:16px}
+textarea,input,select,button{font:inherit;padding:8px;margin:4px 0;background:#222;color:#eee;border:1px solid #444;border-radius:6px}
+textarea,input{width:100%;box-sizing:border-box}button{cursor:pointer}td{padding:4px 12px 4px 0}pre{white-space:pre-wrap;color:#999}</style>
+<h2>Roblox Hub V2</h2><p id="info"></p><table id="list"></table>
+<button onclick="send('start')">Mulai</button> <button onclick="send('stop')">Stop</button> <b id="msg"></b>
+<h3>Akun</h3><textarea id="cookies" rows="4" placeholder="Paste cookie, satu per baris" style="-webkit-text-security:disc"></textarea>
+<button onclick="send('accounts',{text:$('cookies').value})">Tambah akun</button>
+<h3>Server</h3><input id="value" placeholder="Place ID, link game, atau link private server">
+<button onclick="send('server',{value:$('value').value})">Simpan server</button><h3>Notif Discord</h3><input id="hook" type="password" placeholder="Link webhook (kosongkan untuk mematikan)">
+<button onclick="send('webhook',{value:$('hook').value})">Simpan notif</button>
+<pre id="log"></pre>
+<script>
+const key = new URLSearchParams(location.search).get("key");
+const $ = id => document.getElementById(id);
+async function send(name, body) {
+  $("msg").textContent = "Memproses...";
+  try {
+    const r = await fetch("/api/" + name, {method:"POST", headers:{"x-key":key}, body:JSON.stringify(body || {})});
+    const d = await r.json();
+    $("msg").textContent = d.message;
+    if (r.ok && name === "accounts") $("cookies").value = "";
+  } catch { $("msg").textContent = "Tidak tersambung."; }
+  refresh();
+}
+async function refresh() {
+  try {
+    const d = await (await fetch("/api/state", {headers:{"x-key":key}})).json();
+    $("info").textContent = (d.running ? "Berjalan" : "Berhenti") + " | Server: " + d.server;
+    $("list").replaceChildren(...d.accounts.map(a => {
+      const tr = document.createElement("tr");
+      for (const v of [a.name, a.status, "rejoin " + a.rejoins, a.checked === null ? "belum dicek" : "dicek " + a.checked + " dtk lalu"]) tr.insertCell().textContent = v;
+      const del = document.createElement("button");
+      del.textContent = "Hapus";
+      del.onclick = () => { if (confirm("Hapus " + a.name + "?")) send("remove", {userId: a.id}); };
+      tr.insertCell().append(del);
+      return tr;
+    }));
+    $("log").textContent = d.logs.join("\\n");
+  } catch { $("info").textContent = "Tidak tersambung."; }
+}
+refresh(); setInterval(refresh, 5000);
+</script>`;
+
+// ---------- SERVER ----------
+const cfg = load();
+cfg.webKey ||= require("crypto").randomBytes(12).toString("hex");
+save(cfg);
+const key = cfg.webKey;
+
+require("http").createServer(async (req, res) => {
+    const url = new URL(req.url, "http://x");
+    const reply = (code, data) => {
+        res.writeHead(code, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+        res.end(JSON.stringify(data));
+    };
+    if (req.method === "GET" && url.pathname === "/") {
+        if (url.searchParams.get("key") !== key) return reply(403, { message: "Kunci salah" });
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Referrer-Policy": "no-referrer" });
+        return res.end(PAGE);
+    }
+    if (req.headers["x-key"] !== key) return reply(403, { message: "Kunci salah" });
+    try {
+        if (url.pathname === "/api/state") return reply(200, state());
+        let raw = "";
+        for await (const chunk of req) {
+            raw += chunk;
+            if (raw.length > 100000) throw new Error("Data terlalu besar.");
+        }
+        reply(200, { message: await action(url.pathname.slice(5), JSON.parse(raw || "{}")) });
+    } catch (e) {
+        reply(400, { message: e.message });
+    }
+}).on("error", e => { print("[!] Panel gagal: " + e.message); process.exit(1); })
+  .listen(PORT, "127.0.0.1", () => {
+      print(`Panel: http://localhost:${PORT}/?key=${key}`);
+      tunnel(key);
+  });
+process.on("SIGINT", () => process.exit(0));
