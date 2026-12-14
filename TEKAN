@@ -1,0 +1,85 @@
+const { execFileSync } = require('child_process');
+const fs = require('fs');
+
+const TARGET = (process.argv[2] || 'press').toLowerCase();
+const LAYAR = 'layar.png';
+const BATAS_TAHAN_MS = 30000; // pengaman: lepas setelah 30 detik
+
+const jalankan = (cmd, args) =>
+  execFileSync(cmd, args, { maxBuffer: 50 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] });
+
+const sentuh = (aksi, { x, y }) =>
+  jalankan('su', ['-c', `input motionevent ${aksi} ${x} ${y}`]);
+
+const tidur = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Mengembalikan {x, y} tengah tulisan, atau null kalau tidak ada
+function cari() {
+  fs.writeFileSync(LAYAR, jalankan('su', ['-c', 'screencap -p']));
+  const tsv = jalankan('tesseract', [LAYAR, 'stdout', '-l', 'eng', '--psm', '11', 'tsv']).toString();
+
+  // Kumpulkan kata per baris teks, supaya frasa bisa dicocokkan
+  const barisTeks = {};
+  for (const baris of tsv.split('\n')) {
+    const k = baris.trim().split('\t');
+    if (k.length < 12 || k[0] !== '5' || Number(k[10]) < 50) continue;
+    const teks = bersih(k[11]);
+    if (!teks) continue;
+    const [left, top, width, height] = k.slice(6, 10).map(Number);
+    const kunci = k.slice(1, 5).join('-'); // halaman-blok-paragraf-baris
+    (barisTeks[kunci] ||= []).push({ teks, left, top, right: left + width, bottom: top + height });
+  }
+
+  const dicari = TARGET.split(/\s+/).map(bersih).filter(Boolean);
+  for (const kata of Object.values(barisTeks)) {
+    for (let i = 0; i + dicari.length <= kata.length; i++) {
+      const cocok = kata.slice(i, i + dicari.length);
+      if (!cocok.every((w, j) => w.teks === dicari[j])) continue;
+      const x1 = Math.min(...cocok.map((w) => w.left));
+      const x2 = Math.max(...cocok.map((w) => w.right));
+      const y1 = Math.min(...cocok.map((w) => w.top));
+      const y2 = Math.max(...cocok.map((w) => w.bottom));
+      return { x: Math.round((x1 + x2) / 2), y: Math.round((y1 + y2) / 2) };
+    }
+  }
+  return null;
+}
+
+function bersih(teks) {
+  return teks.replace(/[^A-Za-z0-9]/g, '').toLowerCase();
+}
+
+async function main() {
+  let berhenti = false;
+  process.on('SIGINT', () => { berhenti = true; }); // Ctrl+C untuk berhenti
+
+  console.log('Memantau tulisan:', TARGET);
+  while (!berhenti) {
+    const pos = cari();
+    if (!pos) {
+      await tidur(10000); // jeda saat memantau
+      continue;
+    }
+
+    console.log(`Menahan di ${pos.x},${pos.y}`);
+    try {
+      sentuh('DOWN', pos);
+      const mulai = Date.now();
+      let hilang = 0; // harus hilang 2x berturut-turut, karena OCR bisa salah baca
+      while (!berhenti && hilang < 2 && Date.now() - mulai < BATAS_TAHAN_MS) {
+        hilang = cari() ? 0 : hilang + 1;
+        await tidur(50);
+      }
+    } finally {
+      sentuh('UP', pos);
+      console.log('Dilepas, memantau lagi.');
+    }
+    await tidur(500);
+  }
+  console.log('Berhenti.');
+}
+
+main().catch((e) => {
+  console.error('Error:', e.message);
+  process.exit(1);
+});
