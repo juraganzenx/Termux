@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// ROBLOX HUB V2 + AUTO PRESS CAPTCHA - panel web (diatur dari PC) (Termux + root, Node 18+)
+// ROBLOX HUB V2 + AUTO PRESS CAPTCHAA - panel web (diatur dari PC) (Termux + root, Node 18+)
 
 const fs = require("fs");
 const path = require("path");
@@ -322,9 +322,13 @@ function cariTombolDiGrid(cropFile, offsetX, offsetY) {
     }
 
     const foundCaptcha = CAPTCHA_RE.test(fullText);
-    const targetWord = words.find(w => TARGET_WORDS.includes(w.teks));
-
-    return { foundCaptcha, pos: targetWord ? { x: targetWord.x, y: targetWord.y } : null };
+        const targetWord = words.find(w => w.teks === "press");
+        
+        return {
+            foundCaptcha,
+            foundPress: words.some(w => w.teks === "press"),
+            pos: targetWord ? { x: targetWord.x, y: targetWord.y } : null
+        };
 }
 
 async function scan(accounts) {
@@ -366,7 +370,7 @@ async function scan(accounts) {
                             su(`screencap -p '${shot}' && chmod 644 '${shot}'`);
                             execFileSync("magick", [shot, "-crop", `${cw}x${ch}+${offsetX}+${offsetY}`, "+repage", "-resize", "200%", "-colorspace", "Gray", crop], { stdio: "pipe" });
                             const cekUlang = cariTombolDiGrid(crop, offsetX, offsetY);
-                            hilang = cekUlang.foundCaptcha ? 0 : hilang + 1;
+                            hilang = cekUlang.foundPress ? 0 : hilang + 1;
                         }
                     } finally {
                         sentuh("UP", pos);
