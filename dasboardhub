@@ -365,7 +365,7 @@ async function scan(accounts) {
                         const mulai = Date.now();
                         let hilang = 0;
 
-                        while (running && hilang < 2 && Date.now() - mulai < BATAS_TAHAN_MS) {
+                        while (running && hilang < 1 && Date.now() - mulai < BATAS_TAHAN_MS) {
                             await sleep(500);
                             su(`screencap -p '${shot}' && chmod 644 '${shot}'`);
                             execFileSync("magick", [shot, "-crop", `${cw}x${ch}+${offsetX}+${offsetY}`, "+repage", "-resize", "200%", "-colorspace", "Gray", crop], { stdio: "pipe" });
