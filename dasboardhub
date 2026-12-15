@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// ROBLOX HUB V2 + AUTO PRESS CAPTCHAA - panel web (diatur dari PC) (Termuxx + root, Node 18+)
+// ROBLOX HUB V2 + AUTO PRESS CAPTCHAA - panel1 web (diatur dari PC) (Termuxx + root, Node 18+)
 
 const fs = require("fs");
 const path = require("path");
@@ -347,7 +347,15 @@ async function scan(accounts) {
             const offsetY = Math.floor(acc.slot / cols) * ch;
             const crop = path.join(work, `crop_${acc.slot}.png`);
 
-            execFileSync("magick", [shot, "-crop", `${cw}x${ch}+${offsetX}+${offsetY}`, "+repage", "-resize", "200%", "-colorspace", "Gray", crop], { stdio: "pipe" });
+            execFileSync("magick", [
+                shot,
+                "-crop", `${cw}x${ch}+${offsetX}+${offsetY}`,
+                "+repage",
+                "-resize", "300%",
+                "-colorspace", "Gray",
+                "-contrast-stretch", "2%x2%",
+                crop
+            ], { stdio: "pipe" });
 
             const { foundCaptcha, pos } = cariTombolDiGrid(crop, offsetX, offsetY);
 
