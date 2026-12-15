@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// ROBLOX HUB V3 + AUTO PRESS CAPTCHAA - panel web (diatur dari PC) (Termux + root, Node 18+)
+// ROBLOX HUB V2 + AUTO PRESS CAPTCHAA - panel web (diatur dari PC) (Termuxx + root, Node 18+)
 
 const fs = require("fs");
 const path = require("path");
@@ -353,7 +353,7 @@ async function scan(accounts) {
 
             if (foundCaptcha) {
                 if (!acc.captcha) {
-                    console.log(`[${acc.username}] ⚠️ Terlihat "hold", mencoba menahan otomatis...`);
+                    console.log(`[${acc.username}] ⚠️ Terlihat "Press and hold", mencoba menahan otomatis...`);
                     setStatus(acc, "Menahan Captcha");
                 }
                 acc.captcha = true;
@@ -488,94 +488,33 @@ function stop() {
 }
 
 // ---------- AKSI DARI PANEL ----------
-
 async function addAccounts(text) {
-    const lines = String(text)
-        .split(/\r?\n/)
-        .map(l => l.trim())
-        .filter(Boolean);
-
-    if (!lines.length) throw new Error("Paste data akun dulu.");
-
-    const parsed = lines.map((line, i) => {
-        const first = line.indexOf(":");
-        const second = line.indexOf(":", first + 1);
-
-        if (first < 1 || second < 0 || second === line.length - 1) {
-            throw new Error(
-                `Format baris ${i + 1} salah. Gunakan username:password:cookie`
-            );
-        }
-
-        const username = line.slice(0, first).trim();
-        const cookie = line.slice(second + 1)
-            .trim()
-            .replace(/^\.ROBLOSECURITY=/, "")
-            .replace(/^["']|["';]+$/g, "");
-
-        if (!username || !cookie) {
-            throw new Error(`Data baris ${i + 1} tidak lengkap.`);
-        }
-
-        return { username, cookie };
-    });
+    const lines = String(text).split(/\r?\n/).map(l => l.trim()
+        .replace(/^\.ROBLOSECURITY=/, "").replace(/^["']|["';]+$/g, "")).filter(Boolean);
+    if (!lines.length) throw new Error("Paste cookie dulu.");
 
     const cfg = load();
-    const changed = new Map();
-
-    // Verifikasi seluruh cookie sebelum menyimpan
-    for (const [i, item] of parsed.entries()) {
+    const changed = [];
+    for (const [i, cookie] of lines.entries()) {
         let user;
-
-        try {
-            user = await whoami(item.cookie);
-        } catch (e) {
-            throw new Error(
-                `Cookie baris ${i + 1} (${item.username}) gagal diverifikasi.`
-            );
-        }
-
+        try { user = await whoami(cookie); }
+        catch (e) { throw new Error(`Cookie baris ${i + 1} gagal dicek (${e.message}). Tidak ada yang disimpan.`); }
         let acc = cfg.accounts.find(a => a.userId === user.id);
-
         if (!acc) {
-            const pkg = PACKAGES.find(
-                p => !cfg.accounts.some(a => a.package === p)
-            );
-
-            if (!pkg) {
-                throw new Error("Semua package sudah terpakai.");
-            }
-
+            // Pakai package kosong pertama, akun lain tidak bergeser
+            const pkg = PACKAGES.find(p => !cfg.accounts.some(a => a.package === p));
+            if (!pkg) throw new Error("Semua package sudah terpakai. Tidak ada yang disimpan.");
             acc = { package: pkg };
             cfg.accounts.push(acc);
         }
-
-        Object.assign(acc, {
-            username: user.name,
-            userId: user.id,
-            cookie: item.cookie,
-            injected: false
-        });
-
-        changed.set(user.id, acc);
+        Object.assign(acc, { username: user.name, userId: user.id, cookie, injected: false });
+        changed.push(acc);
     }
-
-    cfg.accounts.sort(
-        (a, b) => PACKAGES.indexOf(a.package) -
-                  PACKAGES.indexOf(b.package)
-    );
-
-    if (ready()) {
-        for (const acc of changed.values()) {
-            acc.injected = inject(acc);
-        }
-    }
-
+    cfg.accounts.sort((a, b) => PACKAGES.indexOf(a.package) - PACKAGES.indexOf(b.package));
+    if (ready()) for (const acc of changed) acc.injected = inject(acc);
     save(cfg);
-
-    return `${changed.size} akun berhasil diproses.`;
+    return `${changed.length} akun disimpan.`;
 }
-
 
 function removeAccount(userId) {
     const cfg = load();
@@ -643,9 +582,7 @@ textarea,input,select,button{font:inherit;padding:8px;margin:4px 0;background:#2
 textarea,input{width:100%;box-sizing:border-box}button{cursor:pointer}td{padding:4px 12px 4px 0}pre{white-space:pre-wrap;color:#999}</style>
 <h2>Roblox Hub V2</h2><p id="info"></p><table id="list"></table>
 <button onclick="send('start')">Mulai</button> <button onclick="send('stop')">Stop</button> <b id="msg"></b>
-<h3>Akun</h3><textarea id="cookies" rows="6"
-placeholder="username1:password1:cookie1&#10;username2:password2:cookie2"
-style="-webkit-text-security:disc"></textarea>
+<h3>Akun</h3><textarea id="cookies" rows="4" placeholder="Paste cookie, satu per baris" style="-webkit-text-security:disc"></textarea>
 <button onclick="send('accounts',{text:$('cookies').value})">Tambah akun</button>
 <h3>Server</h3><input id="value" placeholder="Place ID, link game, atau link private server">
 <button onclick="send('server',{value:$('value').value})">Simpan server</button><h3>Notif Discord</h3><input id="hook" type="password" placeholder="Link webhook (kosongkan untuk mematikan)">
