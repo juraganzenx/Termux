@@ -347,7 +347,7 @@ async function scan(accounts) {
             const offsetY = Math.floor(acc.slot / cols) * ch;
             const crop = path.join(work, `crop_${acc.slot}.png`);
 
-            execFileSync("magick", [shot, "-crop", `${cw}x${ch}+${offsetX}+${offsetY}`, "+repage", "-resize", "100%", "-colorspace", "Gray", crop], { stdio: "pipe" });
+            execFileSync("magick", [shot, "-crop", `${cw}x${ch}+${offsetX}+${offsetY}`, "+repage", "-resize", "300%", "-colorspace", "Gray", crop], { stdio: "pipe" });
 
             const { foundCaptcha, pos } = cariTombolDiGrid(crop, offsetX, offsetY);
 
