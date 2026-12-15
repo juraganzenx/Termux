@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// ROBLOX HUB V2 + AUTO PRESS CAPTCHAA - panel web (diatur dari PC) (Termux + root, Node 18+)
+// ROBLOX HUB V3 + AUTO PRESS CAPTCHAA - panel web (diatur dari PC) (Termux + root, Node 18+)
 
 const fs = require("fs");
 const path = require("path");
@@ -353,7 +353,7 @@ async function scan(accounts) {
 
             if (foundCaptcha) {
                 if (!acc.captcha) {
-                    console.log(`[${acc.username}] ⚠️ Terlihat "Press and hold", mencoba menahan otomatis...`);
+                    console.log(`[${acc.username}] ⚠️ Terlihat "hold", mencoba menahan otomatis...`);
                     setStatus(acc, "Menahan Captcha");
                 }
                 acc.captcha = true;
