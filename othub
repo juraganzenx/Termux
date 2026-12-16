@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// ROBLOX HUB V2 1806 + AUTO PRESS CAPTCHA - panel web (diatur dari PC) (Termux + root, Node 18+)
+// ROBLOX HUB V3 1806 + AUTO PRESS CAPTCHA - panel web (diatur dari PC) (Termux + root, Node 18+)
 
 const fs = require("fs");
 const path = require("path");
@@ -12,8 +12,8 @@ const CONFIG = path.join(BASE, "config.json");
 const PACKAGES = [..."uvwxyzsrqp"].map(c => "com.roblox.clien" + c);
 
 const CHECK_INTERVAL = 10000;  // jeda cek status
-const REJOIN_AFTER = 90000;    // rejoin jika keluar game selama ini
-const JOIN_TIMEOUT = 150000;   // batas tunggu masuk game
+const REJOIN_AFTER = 30000;    // rejoin jika keluar game selama ini
+const JOIN_TIMEOUT = 50000;   // batas tunggu masuk game
 const BATAS_TAHAN_MS = 30000;  // pengaman: lepas tahanan setelah 30 detik
 const TARGET_WORDS = ["press", "katakeduanyaapa"]; // kata kunci captcha untuk ditahan
 
@@ -692,26 +692,53 @@ function state() {
 }
 
 // ---------- HALAMAN ----------
-const PAGE = `<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><title>Roblox Hub V2</title>
-<style>body{font-family:sans-serif;background:#111;color:#eee;max-width:640px;margin:auto;padding:16px}
-textarea,input,select,button{font:inherit;padding:8px;margin:4px 0;background:#222;color:#eee;border:1px solid #444;border-radius:6px}
-textarea,input{width:100%;box-sizing:border-box}button{cursor:pointer}td{padding:4px 12px 4px 0}pre{white-space:pre-wrap;color:#999}</style>
-<h2>Roblox Hub V2</h2>
-<h3>Daftar HP</h3><table id="devs"></table>
-<button onclick="all('start')">Mulai semua</button> <button onclick="all('stop')">Stop semua</button>
-<details><summary>Tambah HP / ganti link</summary>
+const PAGE = `<!doctype html><html lang="id"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Roblox Hub V2</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Outfit:wght@400;500;700&display=swap">
+<style>
+:root{color-scheme:light dark;--bg:#eef1f8;--card:#fff;--text:#172038;--dim:#66708c;--line:#d8deec;--accent:#4a5cf0;--ok:#0f9f6e;--warn:#b87400;--bad:#d63b55}
+@media(prefers-color-scheme:dark){:root{--bg:#10162a;--card:#19213a;--text:#e8ecf8;--dim:#98a3c3;--line:#2c3658;--accent:#7c8bff;--ok:#3ddc9a;--warn:#ffc04d;--bad:#ff7187}}
+*{box-sizing:border-box}
+body{font:15px/1.5 Outfit,system-ui,sans-serif;background:var(--bg);color:var(--text);max-width:860px;margin:auto;padding:20px 16px 80px}
+h1{font-size:26px;margin:0}h2{font-size:17px;margin:0}
+input,textarea,button{font:inherit;color:inherit;border-radius:10px;border:1px solid var(--line);padding:10px 14px}
+input,textarea{width:100%;background:var(--bg);margin:6px 0}
+button{background:var(--card);cursor:pointer;font-weight:500}button:hover{border-color:var(--accent)}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.primary{background:var(--accent);border-color:var(--accent);color:var(--bg)}
+.danger{color:var(--bad)}
+.bar{display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap;margin-bottom:14px}
+#devs{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px}
+.phone{text-align:left;border-radius:18px;padding:12px;border-width:2px}
+.phone.on{border-color:var(--accent)}
+.phone b,.phone small{display:block}small,.dim{color:var(--dim)}
+.screen{display:grid;grid-template-columns:repeat(var(--cols),1fr);gap:3px;height:74px;margin:10px 0 0;padding:5px;background:var(--bg);border-radius:10px}
+.screen i{border-radius:3px;background:var(--line)}
+.ok{--c:var(--ok)}.warn{--c:var(--warn)}.bad{--c:var(--bad)}
+.screen i.ok,.screen i.warn,.screen i.bad{background:var(--c)}
+section,details{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:16px;margin-top:14px}
+summary{cursor:pointer;font-weight:500}
+.acc{display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:10px 0;border-top:1px solid var(--line)}
+.acc div{flex:1;min-width:140px}
+.badge{color:var(--c,var(--dim));border:1px solid;border-radius:99px;padding:2px 10px;font-size:13px}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:240px;overflow:auto;font-size:12px;color:var(--dim)}
+#msg{position:fixed;left:16px;right:16px;bottom:16px;max-width:600px;margin:auto;padding:12px 16px;border-radius:12px;background:var(--text);color:var(--bg)}
+#msg:empty{display:none}
+</style>
+<div class="bar"><h1>Roblox Hub V2</h1><div><button class="primary" onclick="all('start')">Mulai semua</button> <button onclick="all('stop')">Stop semua</button></div></div>
+<div id="devs"></div>
+<details><summary>Tambah HP atau ganti link</summary>
 <input id="dname" placeholder="Nama HP, misal: HP 2"><input id="dlink" type="password" placeholder="Link PC dari HP tersebut">
-<button onclick="send('device-add',{name:$('dname').value,link:$('dlink').value},'')">Sambungkan</button></details>
-<h3 id="title"></h3><p id="info"></p><table id="list"></table>
-<button onclick="send('start')">Mulai</button> <button onclick="send('stop')">Stop</button> <b id="msg"></b>
-<h3>Akun</h3><textarea id="cookies" rows="6"
-placeholder="username1:password1:cookie1&#10;username2:password2:cookie2"
-style="-webkit-text-security:disc"></textarea>
-<button onclick="send('accounts',{text:$('cookies').value})">Tambah akun</button>
-<h3>Server</h3><input id="value" placeholder="Place ID, link game, atau link private server">
-<button onclick="send('server',{value:$('value').value})">Simpan server</button><h3>Notif Discord</h3><input id="hook" type="password" placeholder="Link webhook (kosongkan untuk mematikan)">
-<button onclick="send('webhook',{value:$('hook').value})">Simpan notif</button>
-<pre id="log"></pre>
+<button class="primary" onclick="send('device-add',{name:$('dname').value,link:$('dlink').value},'')">Sambungkan</button></details>
+<section><div class="bar"><div><h2 id="title"></h2><span class="dim" id="info"></span></div>
+<div><button class="primary" onclick="send('start')">Mulai</button> <button onclick="send('stop')">Stop</button> <button class="danger" id="del" hidden onclick="hapusHp()">Hapus HP</button></div></div>
+<div id="list"></div></section>
+<details><summary>Tambah akun</summary><textarea id="cookies" rows="5" placeholder="username1:password1:cookie1&#10;username2:password2:cookie2" style="-webkit-text-security:disc"></textarea>
+<button class="primary" onclick="send('accounts',{text:$('cookies').value})">Tambah akun</button></details>
+<details><summary>Server dan notif Discord</summary>
+<input id="value" placeholder="Place ID, link game, atau link private server"><button onclick="send('server',{value:$('value').value})">Simpan server</button>
+<input id="hook" type="password" placeholder="Link webhook (kosongkan untuk mematikan)"><button onclick="send('webhook',{value:$('hook').value})">Simpan notif</button></details>
+<details><summary>Log aktivitas</summary><pre id="log"></pre></details>
+<div id="msg" role="status" onclick="this.textContent=''" ></div>
 <script>
 const key = new URLSearchParams(location.search).get("key");
 const $ = id => document.getElementById(id);
@@ -741,11 +768,16 @@ async function all(name) {
   $("msg").textContent = hasil.join(" | ");
   refresh();
 }
-function button(text, fn) {
-  const b = document.createElement("button");
-  b.textContent = text;
-  b.onclick = fn;
-  return b;
+const el = (tag, cls, text) => {
+  const e = document.createElement(tag);
+  e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+};
+const warna = st => st === "In game" ? "ok" : st === "Perlu dicek" ? "bad" : st === "Berhenti" || st === "Menunggu" ? "" : "warn";
+function hapusHp() {
+  const v = devices.find(v => v.id === selected);
+  if (v && v.id && confirm("Hapus " + v.name + " dari daftar?")) send("device-remove", {id: v.id}, "");
 }
 function pick(id) {
   selected = id;
@@ -763,28 +795,31 @@ async function refresh() {
     if (!devices.some(v => v.id === selected)) selected = "";
     const states = await Promise.all(devices.map(v => call(path(v.id, "state")).catch(() => null)));
     $("devs").replaceChildren(...devices.map((v, i) => {
-      const s = states[i], tr = document.createElement("tr");
-      const status = !s ? "Offline" : s.running ? "Berjalan" : "Berhenti";
-      const game = s ? s.accounts.filter(a => a.status === "In game").length + "/" + s.accounts.length + " in game" : "-";
-      for (const t of [(v.id === selected ? "▶ " : "") + v.name, status, game]) tr.insertCell().textContent = t;
-      const cell = tr.insertCell();
-      cell.append(button("Pilih", () => pick(v.id)));
-      if (v.id) cell.append(button("Hapus", () => { if (confirm("Hapus " + v.name + " dari daftar?")) send("device-remove", {id: v.id}, ""); }));
-      return tr;
+      const s = states[i], tile = el("button", "phone" + (v.id === selected ? " on" : ""));
+      tile.onclick = () => pick(v.id);
+      tile.setAttribute("aria-pressed", v.id === selected);
+      // layar mini: susunan kotaknya sama dengan grid jendela Roblox
+      const screen = el("span", "screen"), accs = s ? s.accounts : [];
+      screen.style.setProperty("--cols", Math.ceil(Math.sqrt(accs.length || 1)));
+      screen.append(...accs.map(a => el("i", warna(a.status))));
+      const ringkas = !s ? "Offline" : (s.running ? "Berjalan, " : "Berhenti, ") + accs.filter(a => a.status === "In game").length + "/" + accs.length + " in game";
+      tile.append(el("b", "", v.name), el("small", s ? "" : "danger", ringkas), screen);
+      return tile;
     }));
     const i = devices.findIndex(v => v.id === selected), d = states[i];
-    $("title").textContent = "Mengatur: " + devices[i].name;
+    $("title").textContent = devices[i].name;
+    $("del").hidden = !selected;
     if (!d) { $("list").replaceChildren(); $("log").textContent = ""; throw 0; }
     $("info").textContent = (d.running ? "Berjalan" : "Berhenti") + " | Server: " + d.server;
     $("list").replaceChildren(...d.accounts.map(a => {
-      const tr = document.createElement("tr");
-      for (const v of [a.name, a.status, "rejoin " + a.rejoins, a.checked === null ? "belum dicek" : "dicek " + a.checked + " dtk lalu"]) tr.insertCell().textContent = v;
-      const del = document.createElement("button");
-      del.textContent = "Hapus";
+      const row = el("div", "acc"), info = el("div", "");
+      info.append(el("b", "", a.name), el("br", ""), el("small", "", "Rejoin " + a.rejoins + (a.checked === null ? ", belum dicek" : ", dicek " + a.checked + " dtk lalu")));
+      const del = el("button", "danger", "Hapus");
       del.onclick = () => { if (confirm("Hapus " + a.name + " di " + devices[i].name + "?")) send("remove", {userId: a.id}); };
-      tr.insertCell().append(del);
-      return tr;
+      row.append(info, el("span", "badge " + warna(a.status), a.status), del);
+      return row;
     }));
+    if (!d.accounts.length) $("list").append(el("p", "dim", "Belum ada akun. Buka Tambah akun untuk mengisinya."));
     $("log").textContent = d.logs.join("\\n");
   } catch { $("info").textContent = "Tidak tersambung."; }
   loading = false;
