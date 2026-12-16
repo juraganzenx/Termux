@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// ROBLOX HUB V3 + AUTO PRESS CAPTCHAAc - panel web (diatur dari PC) (Termux + root, Node 18+)
+// ROBLOX HUB V3 + AUTO PRESS CAPTCHAA - panel web (diatur dari PC) (Termux + root, Node 18+)
 
 const fs = require("fs");
 const path = require("path");
@@ -26,7 +26,18 @@ const DEPENDENCIES = [
     { name: "SQLite", command: "sqlite3", args: ["-version"], pkg: "sqlite", required: true },
     { name: "Tesseract OCR", command: "tesseract", args: ["--version"], pkg: "tesseract", required: true },
     { name: "ImageMagick", command: "magick", args: ["-version"], pkg: "imagemagick", required: true },
+    { name: "Cloudflared", command: "cloudflared", args: ["--version"], pkg: "cloudflared", required: false }
 ];
+
+function pkgAvailable() {
+    try {
+        // pkg adalah script Termux; tidak semua versi mendukung opsi --version.
+        execFileSync("sh", ["-c", "command -v pkg >/dev/null 2>&1"], { stdio: "ignore", timeout: 5000 });
+        return true;
+    } catch {
+        return false;
+    }
+}
 
 function commandWorks(dep) {
     try {
@@ -38,14 +49,12 @@ function commandWorks(dep) {
 }
 
 async function installDependencies() {
-    console.log("\\n================================");
+    console.log("\n================================");
     console.log(" ROBLOX HUB - DEPENDENCY CHECK ");
     console.log("================================");
 
-    try {
-        execFileSync("pkg", ["--version"], { stdio: "ignore", timeout: 10000 });
-    } catch {
-        throw new Error("Perintah pkg tidak tersedia. Jalankan script dari Termux.");
+    if (!pkgAvailable()) {
+        throw new Error("Perintah pkg tidak ditemukan di PATH. Jalankan dari aplikasi Termux resmi.");
     }
 
     const missing = DEPENDENCIES.filter(dep => !commandWorks(dep));
@@ -63,7 +72,7 @@ async function installDependencies() {
     }
 
     for (const dep of missing) {
-        console.log(`\\n[INSTALL] ${dep.name}: pkg install ${dep.pkg}`);
+        console.log(`\n[INSTALL] ${dep.name}: pkg install ${dep.pkg}`);
         try {
             execFileSync("pkg", ["install", "-y", dep.pkg], {
                 stdio: "inherit",
@@ -77,6 +86,7 @@ async function installDependencies() {
             console.log(`[OK] ${dep.name} siap digunakan.`);
         } else {
             console.log(`[GAGAL] ${dep.name} belum tersedia.`);
+            if (!dep.required) console.log("[INFO] Fitur tunnel eksternal akan dinonaktifkan.");
         }
     }
 
@@ -265,9 +275,31 @@ function arrange(acc) {
     }
 }
 
+const PORT = 3000;
+
 function setStatus(acc, status) {
     if (acc.status !== status) acc.since = Date.now();
     acc.status = status;
+}
+
+let publicLink = "";
+
+// Jalankan cloudflared dari sini, jadi cukup satu sesi Termux
+function tunnel(key) {
+    const child = spawn("cloudflared",
+        ["tunnel", "--url", `http://127.0.0.1:${PORT}`], { stdio: ["ignore", "ignore", "pipe"] });
+    process.on("exit", () => child.kill());
+    child.on("error", () => console.log("[WARN] Link PC tidak aktif. Jalankan: pkg install cloudflared"));
+    child.stderr.on("data", data => {
+        if (String(data).includes("status 429")) {
+            console.log("[WARN] Link PC ditolak (429, terlalu sering). Coba lagi nanti.");
+        }
+        const url = String(data).match(/https:\/\/(?!api\.)[a-z0-9-]+\.trycloudflare\.com/)?.[0];
+        if (url && !publicLink) {
+            publicLink = `${url}/?key=${key}`;
+            console.log(`\nLink PC: ${publicLink}\n`);
+        }
+    });
 }
 
 function parseServerLink(text) {
@@ -707,111 +739,197 @@ function setServer({ value }) {
     return `Server ${type} disimpan.`;
 }
 
-// ---------- TERMINAL DASHBOARD ----------
-const readline = require("readline");
-const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-const ask = prompt => new Promise(resolve => rl.question(prompt, answer => resolve(answer.trim())));
-
-function showAccounts() {
-    const cfg = load();
-    console.log("\nDAFTAR AKUN");
-    console.log("-".repeat(65));
-    if (!cfg.accounts.length) return console.log("Belum ada akun.");
-    cfg.accounts.forEach((a, i) => {
-        const live = active.find(x => x.userId === a.userId);
-        console.log(`${i + 1}. ${a.username} | ${a.package} | ${running ? (live?.status || "Menunggu") : "Berhenti"} | Rejoin: ${live?.rejoins || 0}`);
-    });
-    console.log("-".repeat(65));
+let busy = false;
+async function action(name, body) {
+    if (name === "stop") { stop(); return "Dihentikan."; }
+    if (name === "webhook") return setWebhook(body.value);
+    if (running) throw new Error("Stop dulu sebelum mengubah atau memulai.");
+    if (busy) throw new Error("Masih memproses, tunggu sebentar.");
+    busy = true;
+    try {
+        if (name === "accounts") return await addAccounts(body.text);
+        if (name === "server") return setServer(body);
+        if (name === "remove") return removeAccount(body.userId);
+        if (name === "start") {
+            start().catch(e => { running = false; console.log("[!] " + e.message); });
+            return "Memulai...";
+        }
+        throw new Error("Aksi tidak dikenal.");
+    } finally { busy = false; }
 }
 
-async function menuAddAccounts() {
-    console.log("\nPaste akun satu per baris: username:password:cookie");
-    console.log("Kirim baris kosong untuk selesai. Jangan bagikan cookie kepada siapa pun.");
+function state() {
+    const cfg = load();
+    return {
+        running,
+        server: cfg.server?.type || "belum diisi",
+        logs,
+        accounts: cfg.accounts.map(c => {
+            const a = active.find(x => x.userId === c.userId) || {};
+            return { id: c.userId, name: c.username, status: running ? a.status || "Menunggu" : "Berhenti", rejoins: a.rejoins || 0,
+                checked: a.checked ? Math.round((Date.now() - a.checked) / 1000) : null };
+        })
+    };
+}
+
+// ---------- HALAMAN ----------
+const PAGE = `<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><title>Roblox Hub V2</title>
+<style>body{font-family:sans-serif;background:#111;color:#eee;max-width:640px;margin:auto;padding:16px}
+textarea,input,select,button{font:inherit;padding:8px;margin:4px 0;background:#222;color:#eee;border:1px solid #444;border-radius:6px}
+textarea,input{width:100%;box-sizing:border-box}button{cursor:pointer}td{padding:4px 12px 4px 0}pre{white-space:pre-wrap;color:#999}</style>
+<h2>Roblox Hub V2</h2><p id="info"></p><table id="list"></table>
+<button onclick="send('start')">Mulai</button> <button onclick="send('stop')">Stop</button> <b id="msg"></b>
+<h3>Akun</h3><textarea id="cookies" rows="6"
+placeholder="username1:password1:cookie1&#10;username2:password2:cookie2"
+style="-webkit-text-security:disc"></textarea>
+<button onclick="send('accounts',{text:$('cookies').value})">Tambah akun</button>
+<h3>Server</h3><input id="value" placeholder="Place ID, link game, atau link private server">
+<button onclick="send('server',{value:$('value').value})">Simpan server</button><h3>Notif Discord</h3><input id="hook" type="password" placeholder="Link webhook (kosongkan untuk mematikan)">
+<button onclick="send('webhook',{value:$('hook').value})">Simpan notif</button>
+<pre id="log"></pre>
+<script>
+const key = new URLSearchParams(location.search).get("key");
+const $ = id => document.getElementById(id);
+async function send(name, body) {
+  $("msg").textContent = "Memproses...";
+  try {
+    const r = await fetch("/api/" + name, {method:"POST", headers:{"x-key":key}, body:JSON.stringify(body || {})});
+    const d = await r.json();
+    $("msg").textContent = d.message;
+    if (r.ok && name === "accounts") $("cookies").value = "";
+  } catch { $("msg").textContent = "Tidak tersambung."; }
+  refresh();
+}
+async function refresh() {
+  try {
+    const d = await (await fetch("/api/state", {headers:{"x-key":key}})).json();
+    $("info").textContent = (d.running ? "Berjalan" : "Berhenti") + " | Server: " + d.server;
+    $("list").replaceChildren(...d.accounts.map(a => {
+      const tr = document.createElement("tr");
+      for (const v of [a.name, a.status, "rejoin " + a.rejoins, a.checked === null ? "belum dicek" : "dicek " + a.checked + " dtk lalu"]) tr.insertCell().textContent = v;
+      const del = document.createElement("button");
+      del.textContent = "Hapus";
+      del.onclick = () => { if (confirm("Hapus " + a.name + "?")) send("remove", {userId: a.id}); };
+      tr.insertCell().append(del);
+      return tr;
+    }));
+    $("log").textContent = d.logs.join("\\n");
+  } catch { $("info").textContent = "Tidak tersambung."; }
+}
+refresh(); setInterval(refresh, 5000);
+</script>`;
+
+// ---------- DASHBOARD TERMUX (TANPA WEB SERVER) ----------
+const readline = require("readline/promises");
+const { stdin, stdout } = require("process");
+const rl = readline.createInterface({ input: stdin, output: stdout });
+
+async function tanya(label) {
+    return (await rl.question(label)).trim();
+}
+
+async function inputAkun() {
+    console.log("\nMasukkan akun dengan format username:password:cookie.");
+    console.log("Satu akun per baris. Enter kosong untuk selesai.");
     const lines = [];
     while (true) {
-        const line = await ask(`Akun ${lines.length + 1} (kosong=selesai): `);
-        if (!line) break;
-        lines.push(line);
+        const line = await rl.question(`Akun ${lines.length + 1}: `);
+        if (!line.trim()) break;
+        lines.push(line.trim());
     }
     if (!lines.length) return console.log("Tidak ada data dimasukkan.");
-    console.log(await addAccounts(lines.join("\n")));
+    try { console.log(await addAccounts(lines.join("\n"))); }
+    catch (e) { console.log("[ERROR] " + e.message); }
 }
 
-async function menuRemoveAccount() {
+async function hapusAkun() {
     const cfg = load();
     if (!cfg.accounts.length) return console.log("Belum ada akun.");
-    showAccounts();
-    const n = Number(await ask("Nomor akun yang dihapus: "));
-    if (!Number.isInteger(n) || n < 1 || n > cfg.accounts.length) return console.log("Nomor tidak valid.");
-    const acc = cfg.accounts[n - 1];
-    if (await ask(`Hapus akun ${acc.username}? (y/n): `) !== "y") return console.log("Dibatalkan.");
-    console.log(removeAccount(acc.userId));
+    cfg.accounts.forEach((a, i) => console.log(`[${i + 1}] ${a.username} (${a.package})`));
+    const n = Number(await tanya("Nomor akun yang dihapus: "));
+    if (!Number.isInteger(n) || n < 1 || n > cfg.accounts.length) return console.log("Pilihan tidak valid.");
+    if (running) return console.log("Stop bot dahulu.");
+    console.log(removeAccount(cfg.accounts[n - 1].userId));
 }
 
-function showMenu() {
-    const cfg = load();
+function tampilStatus() {
+    const s = state();
     console.log("\n========================================");
     console.log("          ROBLOX HUB - TERMUX");
     console.log("========================================");
-    console.log(`Status : ${running ? "BERJALAN" : "BERHENTI"}`);
-    console.log(`Akun   : ${cfg.accounts.length}`);
-    console.log(`Server : ${cfg.server?.type || "belum diatur"}`);
+    console.log(`Status : ${s.running ? "BERJALAN" : "BERHENTI"}`);
+    console.log(`Akun   : ${s.accounts.length}`);
+    console.log(`Server : ${s.server}`);
     console.log("----------------------------------------");
-    console.log("[1] Tambah akun");
-    console.log("[2] Lihat akun");
-    console.log("[3] Hapus akun");
-    console.log("[4] Atur Place ID / Private Server");
-    console.log("[5] Atur Discord Webhook");
-    console.log("[6] Mulai bot");
-    console.log("[7] Stop bot");
-    console.log("[8] Cek dependency dan root");
-    console.log("[0] Keluar");
-    console.log("========================================");
-}
-
-async function mainMenu() {
-    await installDependencies();
-    while (true) {
-        showMenu();
-        const choice = await ask("Pilih menu: ");
-        try {
-            if (choice === "1") await menuAddAccounts();
-            else if (choice === "2") showAccounts();
-            else if (choice === "3") await menuRemoveAccount();
-            else if (choice === "4") {
-                const value = await ask("Masukkan Place ID / link game / link private server: ");
-                console.log(setServer({ value }));
-            } else if (choice === "5") {
-                const value = await ask("Webhook Discord (kosongkan untuk mematikan): ");
-                console.log(await setWebhook(value));
-            } else if (choice === "6") {
-                if (running) console.log("Bot sudah berjalan.");
-                else start().catch(e => { running = false; console.log("[!] " + e.message); });
-                console.log("Perintah mulai dikirim. Lihat log di bawah.");
-            } else if (choice === "7") stop();
-            else if (choice === "8") console.log(ready() ? "[OK] Root dan dependency wajib tersedia." : "[!] Pemeriksaan gagal.");
-            else if (choice === "0") {
-                stop();
-                rl.close();
-                process.exit(0);
-            } else console.log("Pilihan tidak valid.");
-        } catch (e) {
-            console.log("[!] " + e.message);
-        }
-        await ask("\nTekan Enter untuk kembali ke menu...");
+    if (s.accounts.length) {
+        s.accounts.forEach((a, i) => console.log(`${i + 1}. ${a.name} | ${a.status} | rejoin: ${a.rejoins}`));
     }
+    console.log("----------------------------------------");
 }
 
-process.on("SIGINT", () => {
-    console.log("\nMenghentikan bot...");
-    stop();
+async function dashboardTerminal() {
+    while (true) {
+        tampilStatus();
+        console.log("[1] Tambah akun");
+        console.log("[2] Lihat akun");
+        console.log("[3] Hapus akun");
+        console.log("[4] Atur Place ID / Private Server");
+        console.log("[5] Atur Discord Webhook");
+        console.log("[6] Mulai bot");
+        console.log("[7] Stop bot");
+        console.log("[8] Cek dependency dan root");
+        console.log("[0] Keluar");
+        const pilih = await tanya("\nPilih menu: ");
+        try {
+            if (pilih === "1") await inputAkun();
+            else if (pilih === "2") tampilStatus();
+            else if (pilih === "3") await hapusAkun();
+            else if (pilih === "4") {
+                const value = await tanya("Masukkan Place ID / link game / private server: ");
+                console.log(setServer({ value }));
+            } else if (pilih === "5") {
+                const value = await tanya("Webhook Discord (kosongkan untuk mematikan): ");
+                console.log(await setWebhook(value));
+            } else if (pilih === "6") {
+                if (running) console.log("Bot sudah berjalan.");
+                else start().catch(e => { running = false; console.log("[ERROR] " + e.message); });
+                console.log("Perintah mulai dikirim.");
+            } else if (pilih === "7") stop();
+            else if (pilih === "8") {
+                console.log("Root : " + (() => { try { return su("id").split("\\n")[0]; } catch { return "TIDAK TERSEDIA"; } })());
+                for (const d of DEPENDENCIES) console.log(`${d.name}: ${commandWorks(d) ? "OK" : "BELUM ADA"}${d.required ? " (wajib)" : " (opsional)"}`);
+                console.log("pkg: " + (pkgAvailable() ? "tersedia" : "tidak ditemukan di PATH"));
+            } else if (pilih === "0") {
+                if (running) stop();
+                break;
+            } else console.log("Pilihan tidak valid.");
+        } catch (e) { console.log("[ERROR] " + e.message); }
+        if (pilih !== "0") await tanya("\nTekan Enter untuk kembali ke menu...");
+    }
     rl.close();
     process.exit(0);
-});
+}
 
-mainMenu().catch(e => {
-    console.log("[FATAL] " + e.message);
-    stop();
-    rl.close();
+(async () => {
+    console.log("\n========================================");
+    console.log("       ROBLOX HUB - TERMUX EDITION");
+    console.log("========================================");
+    // Jangan hentikan dashboard hanya karena pkg tidak terdeteksi.
+    // Ini memungkinkan pengguna melihat dependency yang kurang dan instruksi pemasangannya.
+    if (pkgAvailable()) {
+        try {
+            await installDependencies();
+        } catch (e) {
+            console.log("[WARN] Pemeriksaan dependency: " + e.message);
+            console.log("Dashboard tetap dibuka; dependency wajib yang belum ada perlu dipasang manual.");
+        }
+    } else {
+        console.log("[WARN] Perintah pkg tidak ditemukan di PATH.");
+        console.log("Pastikan menjalankan script dari aplikasi Termux resmi.");
+        console.log("Dashboard tetap dibuka.");
+    }
+    await dashboardTerminal();
+})().catch(e => {
+    console.error("[FATAL]", e.message);
     process.exitCode = 1;
 });
