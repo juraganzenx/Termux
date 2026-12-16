@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// ROBLOX HUB V3 + AUTO PRESS CAPTCHAA - panel web (diatur dari PC) (Termux + root, Node 18+)
+// ROBLOX HUB V3 + AUTO PRESS CAPTCHAA - apanel web (diatur dari PC) (Termux + root, Node 18+)
 
 const fs = require("fs");
 const path = require("path");
@@ -20,89 +20,6 @@ const TARGET_WORDS = ["press", "katakeduanyaapa"]; // kata kunci captcha untuk d
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const bersih = teks => teks.replace(/[^A-Za-z0-9]/g, "").toLowerCase();
 
-
-// ---------- DEPENDENCY AUTO INSTALLER ----------
-const DEPENDENCIES = [
-    { name: "SQLite", command: "sqlite3", args: ["-version"], pkg: "sqlite", required: true },
-    { name: "Tesseract OCR", command: "tesseract", args: ["--version"], pkg: "tesseract", required: true },
-    { name: "ImageMagick", command: "magick", args: ["-version"], pkg: "imagemagick", required: true },
-    { name: "Cloudflared", command: "cloudflared", args: ["--version"], pkg: "cloudflared", required: false }
-];
-
-function pkgAvailable() {
-    try {
-        // pkg adalah script Termux; tidak semua versi mendukung opsi --version.
-        execFileSync("sh", ["-c", "command -v pkg >/dev/null 2>&1"], { stdio: "ignore", timeout: 5000 });
-        return true;
-    } catch {
-        return false;
-    }
-}
-
-function commandWorks(dep) {
-    try {
-        execFileSync(dep.command, dep.args, { stdio: "ignore", timeout: 15000 });
-        return true;
-    } catch {
-        return false;
-    }
-}
-
-async function installDependencies() {
-    console.log("\n================================");
-    console.log(" ROBLOX HUB - DEPENDENCY CHECK ");
-    console.log("================================");
-
-    if (!pkgAvailable()) {
-        throw new Error("Perintah pkg tidak ditemukan di PATH. Jalankan dari aplikasi Termux resmi.");
-    }
-
-    const missing = DEPENDENCIES.filter(dep => !commandWorks(dep));
-    if (!missing.length) {
-        console.log("[OK] Semua dependency tersedia.");
-        return;
-    }
-
-    console.log(`[!] ${missing.length} dependency belum tersedia.`);
-    try {
-        console.log("[INSTALL] Menjalankan pkg update...");
-        execFileSync("pkg", ["update", "-y"], { stdio: "inherit", timeout: 180000 });
-    } catch {
-        console.log("[WARN] pkg update gagal; mencoba instalasi package.");
-    }
-
-    for (const dep of missing) {
-        console.log(`\n[INSTALL] ${dep.name}: pkg install ${dep.pkg}`);
-        try {
-            execFileSync("pkg", ["install", "-y", dep.pkg], {
-                stdio: "inherit",
-                timeout: 300000
-            });
-        } catch {
-            console.log(`[WARN] Perintah instalasi ${dep.name} mengembalikan error.`);
-        }
-
-        if (commandWorks(dep)) {
-            console.log(`[OK] ${dep.name} siap digunakan.`);
-        } else {
-            console.log(`[GAGAL] ${dep.name} belum tersedia.`);
-            if (!dep.required) console.log("[INFO] Fitur tunnel eksternal akan dinonaktifkan.");
-        }
-    }
-
-    const failedRequired = DEPENDENCIES.filter(
-        dep => dep.required && !commandWorks(dep)
-    );
-    if (failedRequired.length) {
-        throw new Error(
-            "Dependency wajib belum tersedia: " +
-            failedRequired.map(dep => dep.name).join(", ") +
-            ". Instal manual dengan pkg install."
-        );
-    }
-
-    console.log("\\n[OK] Pemeriksaan dependency selesai.");
-}
 
 // ---------- CONFIG ----------
 function load() {
@@ -172,14 +89,8 @@ function sentuh(aksi, { x, y }) {
 
 function ready() {
     try { su("id"); } catch {
-        console.log("[!] Root tidak tersedia. Pastikan perangkat sudah di-root.");
+        console.log("[!] Root tidak tersedia. Pastikan perangkat sudah di-root dan izin su diberikan.");
         return false;
-    }
-    for (const dep of DEPENDENCIES.filter(d => d.required)) {
-        if (!commandWorks(dep)) {
-            console.log(`[!] ${dep.name} belum tersedia. Jalankan: pkg install ${dep.pkg}`);
-            return false;
-        }
     }
     return true;
 }
@@ -550,7 +461,7 @@ async function start() {
     const cfg = load();
     if (!cfg.accounts.length) throw new Error("Akun belum diisi.");
     if (!cfg.server) throw new Error("Place ID / link PS belum diisi.");
-    if (!ready()) throw new Error("Root atau SQLite tidak tersedia.");
+    if (!ready()) throw new Error("Root tidak tersedia.");
     const id = ++run;
     running = true;
     active = [];
@@ -877,7 +788,6 @@ async function dashboardTerminal() {
         console.log("[5] Atur Discord Webhook");
         console.log("[6] Mulai bot");
         console.log("[7] Stop bot");
-        console.log("[8] Cek dependency dan root");
         console.log("[0] Keluar");
         const pilih = await tanya("\nPilih menu: ");
         try {
@@ -914,20 +824,6 @@ async function dashboardTerminal() {
     console.log("\n========================================");
     console.log("       ROBLOX HUB - TERMUX EDITION");
     console.log("========================================");
-    // Jangan hentikan dashboard hanya karena pkg tidak terdeteksi.
-    // Ini memungkinkan pengguna melihat dependency yang kurang dan instruksi pemasangannya.
-    if (pkgAvailable()) {
-        try {
-            await installDependencies();
-        } catch (e) {
-            console.log("[WARN] Pemeriksaan dependency: " + e.message);
-            console.log("Dashboard tetap dibuka; dependency wajib yang belum ada perlu dipasang manual.");
-        }
-    } else {
-        console.log("[WARN] Perintah pkg tidak ditemukan di PATH.");
-        console.log("Pastikan menjalankan script dari aplikasi Termux resmi.");
-        console.log("Dashboard tetap dibuka.");
-    }
     await dashboardTerminal();
 })().catch(e => {
     console.error("[FATAL]", e.message);
