@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// ROBLOX HUB V3 1806 + AUTO PRESS CAPTCHA - panel web (diatur dari PC) (Termux + root, Node 18+)
+// ROBLOX HUB V4 1806 + AUTO PRESS CAPTCHA - panel web (diatur dari PC) (Termux + root, Node 18+)
 
 const fs = require("fs");
 const path = require("path");
@@ -12,8 +12,8 @@ const CONFIG = path.join(BASE, "config.json");
 const PACKAGES = [..."uvwxyzsrqp"].map(c => "com.roblox.clien" + c);
 
 const CHECK_INTERVAL = 10000;  // jeda cek status
-const REJOIN_AFTER = 30000;    // rejoin jika keluar game selama ini
-const JOIN_TIMEOUT = 50000;   // batas tunggu masuk game
+const REJOIN_AFTER = 90000;    // rejoin jika keluar game selama ini
+const JOIN_TIMEOUT = 150000;   // batas tunggu masuk game
 const BATAS_TAHAN_MS = 30000;  // pengaman: lepas tahanan setelah 30 detik
 const TARGET_WORDS = ["press", "katakeduanyaapa"]; // kata kunci captcha untuk ditahan
 
@@ -605,63 +605,73 @@ function setServer({ value }) {
 }
 
 // ---------- MULTI HP ----------
-// HP pusat menyimpan daftar HP lain lalu meneruskan perintah ke link mereka
-async function remote(dev, path, body) {
-    let res, data;
-    try {
-        res = await fetch(dev.url + "/api/" + path, {
-            method: body ? "POST" : "GET",
-            headers: { "x-key": dev.key },
-            body: body && JSON.stringify(body),
-            signal: AbortSignal.timeout(body ? 100000 : 8000)
-        });
-        data = await res.json();
-    } catch {
-        throw new Error(`${dev.name} tidak tersambung. Cek skripnya, atau linknya sudah ganti.`);
-    }
-    if (!res.ok) throw new Error(`${dev.name}: ${data.message}`);
-    return data;
+// HP tambahan yang melapor ke HP utama (disimpan di memori saja)
+const agents = new Map();
+const online = a => a && Date.now() - a.seen < 15000;
+let nomor = 0;
+
+// Dari HP tambahan: terima status + hasil perintah, balas dengan perintah baru
+function lapor({ id, name, state, results }) {
+    if (!/^\w+$/.test(id)) throw new Error("ID tidak valid.");
+    const a = agents.get(id) || { queue: [], waiting: new Map() };
+    agents.set(id, a);
+    Object.assign(a, { name: String(name).slice(0, 30), state, seen: Date.now() });
+    for (const r of results || []) a.waiting.get(r.n)?.(r);
+    return { commands: a.queue.splice(0) };
 }
 
-async function addDevice(body) {
-    const name = String(body.name || "").trim().slice(0, 30);
-    let url;
-    try { url = new URL(String(body.link || "").trim()); } catch {}
-    const key = url?.searchParams.get("key");
-    if (!name) throw new Error("Isi nama HP.");
-    if (!key || !/^\w+$/.test(key) || url.protocol !== "https:" || !url.hostname.endsWith(".trycloudflare.com")) {
-        throw new Error("Tempel Link PC lengkap dari HP tersebut (https://....trycloudflare.com/?key=...).");
-    }
-    if (key === load().webKey) throw new Error("Itu link HP ini sendiri.");
-    const dev = { name, url: url.origin, key };
-    await remote(dev, "rename", { name }); // sekaligus tes sambungan
-
-    const cfg = load();
-    // Nama atau kunci sama = HP lama dengan link baru
-    const old = (cfg.devices || []).find(d => d.name === name || d.key === key);
-    dev.id = old?.id || require("crypto").randomBytes(4).toString("hex");
-    cfg.devices = [...(cfg.devices || []).filter(d => d.name !== name && d.key !== key), dev];
-    save(cfg);
-    return `${name} tersambung.`;
+function perintah(a, cmd, body) {
+    if (!online(a)) throw new Error("HP itu sedang offline.");
+    const n = ++nomor;
+    return new Promise((resolve, reject) => {
+        const selesai = () => {
+            clearTimeout(timer);
+            a.waiting.delete(n);
+            a.queue = a.queue.filter(c => c.n !== n);
+        };
+        const timer = setTimeout(() => { selesai(); reject(new Error(`${a.name} belum menjawab, cek lagi statusnya.`)); }, 90000);
+        a.waiting.set(n, r => { selesai(); r.ok ? resolve({ message: r.message }) : reject(new Error(r.message)); });
+        a.queue.push({ n, cmd, body });
+    });
 }
 
-function removeDevice(id) {
-    const cfg = load();
-    cfg.devices = (cfg.devices || []).filter(d => d.id !== id);
-    save(cfg);
-    return "HP dihapus dari daftar.";
+// Mode HP tambahan: tidak membuat link, hanya menghubungi HP utama
+async function gabung(url, key, id, name) {
+    let results = [], tersambung = null;
+    console.log(`Menyambung sebagai "${name}"... (Ctrl+C untuk keluar)`);
+    while (true) {
+        const kirim = results.splice(0);
+        try {
+            const res = await fetch(url + "/api/agent", {
+                method: "POST",
+                headers: { "x-key": key },
+                body: JSON.stringify({ id, name, state: state(), results: kirim }),
+                signal: AbortSignal.timeout(10000)
+            });
+            if (!res.ok) throw new Error("HTTP " + res.status);
+            const { commands } = await res.json();
+            if (tersambung !== true) console.log("[+] Tersambung ke HP utama.");
+            tersambung = true;
+            for (const { n, cmd, body } of commands) {
+                if (!/^(start|stop|accounts|server|remove|webhook)$/.test(cmd)) continue;
+                action(cmd, body).then(
+                    message => results.push({ n, ok: true, message }),
+                    e => results.push({ n, ok: false, message: e.message }));
+            }
+        } catch (e) {
+            results.unshift(...kirim);
+            if (tersambung !== false) console.log("[!] Belum tersambung (" + e.message + "). Mencoba terus. Cek link dan HP utama.");
+            tersambung = false;
+        }
+        await sleep(3000);
+    }
 }
 
 let busy = false;
 async function action(name, body) {
     if (name === "stop") { stop(); return "Dihentikan."; }
     if (name === "webhook") return setWebhook(body.value);
-    if (name === "device-add") return addDevice(body);
-    if (name === "device-remove") return removeDevice(body.id);
-    if (name === "rename") {
-        save({ ...load(), name: String(body.name || "").slice(0, 30) });
-        return "Nama disimpan.";
-    }
+    if (name === "device-remove") { agents.delete(body.id); return "HP dihapus dari daftar."; }
     if (running) throw new Error("Stop dulu sebelum mengubah atau memulai.");
     if (busy) throw new Error("Masih memproses, tunggu sebentar.");
     busy = true;
@@ -726,9 +736,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:240px;overflow:auto;f
 </style>
 <div class="bar"><h1>Roblox Hub V2</h1><div><button class="primary" onclick="all('start')">Mulai semua</button> <button onclick="all('stop')">Stop semua</button></div></div>
 <div id="devs"></div>
-<details><summary>Tambah HP atau ganti link</summary>
-<input id="dname" placeholder="Nama HP, misal: HP 2"><input id="dlink" type="password" placeholder="Link PC dari HP tersebut">
-<button class="primary" onclick="send('device-add',{name:$('dname').value,link:$('dlink').value},'')">Sambungkan</button></details>
+<p class="dim">Untuk menambah HP: jalankan skrip di HP itu, pilih "Masukkan link", lalu tempel link panel ini.</p>
 <section><div class="bar"><div><h2 id="title"></h2><span class="dim" id="info"></span></div>
 <div><button class="primary" onclick="send('start')">Mulai</button> <button onclick="send('stop')">Stop</button> <button class="danger" id="del" hidden onclick="hapusHp()">Hapus HP</button></div></div>
 <div id="list"></div></section>
@@ -755,7 +763,6 @@ async function send(name, body, id = selected) {
   try {
     $("msg").textContent = (await call(path(id, name), body || {})).message;
     if (name === "accounts") $("cookies").value = "";
-    if (name === "device-add") $("dname").value = $("dlink").value = "";
   } catch (e) { $("msg").textContent = e.message; }
   refresh();
 }
@@ -834,6 +841,7 @@ cfg.webKey ||= require("crypto").randomBytes(12).toString("hex");
 save(cfg);
 const key = cfg.webKey;
 
+function utama() {
 require("http").createServer(async (req, res) => {
     const url = new URL(req.url, "http://x");
     const reply = (code, data) => {
@@ -848,13 +856,16 @@ require("http").createServer(async (req, res) => {
     if (req.headers["x-key"] !== key) return reply(403, { message: "Kunci salah" });
     try {
         if (url.pathname === "/api/devices") {
-            return reply(200, (load().devices || []).map(d => ({ id: d.id, name: d.name })));
+            return reply(200, [...agents].map(([id, a]) => ({ id, name: a.name })));
         }
-        // /api/d/<id>/<perintah> diteruskan ke HP lain
+        // /api/d/<id>/<perintah> untuk HP tambahan
         const [, id, cmd] = url.pathname.match(/^\/api\/d\/(\w+)\/(state|start|stop|accounts|server|remove|webhook)$/) || [];
-        const dev = id && (load().devices || []).find(d => d.id === id);
+        const dev = id && agents.get(id);
         if (id && !dev) throw new Error("HP tidak ditemukan.");
-        if (cmd === "state") return reply(200, await remote(dev, "state"));
+        if (cmd === "state") {
+            if (!online(dev)) throw new Error("Offline");
+            return reply(200, dev.state);
+        }
         if (url.pathname === "/api/state") return reply(200, state());
         let raw = "";
         for await (const chunk of req) {
@@ -862,7 +873,8 @@ require("http").createServer(async (req, res) => {
             if (raw.length > 100000) throw new Error("Data terlalu besar.");
         }
         const body = JSON.parse(raw || "{}");
-        if (dev) return reply(200, await remote(dev, cmd, body));
+        if (url.pathname === "/api/agent") return reply(200, lapor(body));
+        if (dev) return reply(200, await perintah(dev, cmd, body));
         reply(200, { message: await action(url.pathname.slice(5), body) });
     } catch (e) {
         reply(400, { message: e.message });
@@ -872,6 +884,41 @@ require("http").createServer(async (req, res) => {
       print(`Panel: http://localhost:${PORT}/?key=${key}`);
       tunnel(key);
   });
+}
+
+// ---------- PILIH MODE ----------
+async function mulai() {
+    const rl = require("readline").createInterface({ input: process.stdin });
+    const lines = rl[Symbol.asyncIterator]();
+    const tanya = async q => {
+        process.stdout.write(q);
+        const { value, done } = await lines.next();
+        if (done) process.exit(0);
+        return value.trim();
+    };
+    console.log("1. Buat link (HP utama)\n2. Masukkan link (HP tambahan)");
+    let pilih;
+    do pilih = await tanya("Pilih 1/2: "); while (pilih !== "1" && pilih !== "2");
+    if (pilih === "1") { rl.close(); return utama(); }
+
+    const data = load();
+    const name = await tanya(`Nama HP ini${data.name ? ` [Enter = ${data.name}]` : ""}: `) || data.name || "HP tambahan";
+    let url, k;
+    while (!k) {
+        const teks = await tanya(`Tempel link HP utama${data.hub ? " [Enter = link terakhir]" : ""}: `) || data.hub || "";
+        try {
+            url = new URL(teks);
+            const aman = url.protocol === "https:" && url.hostname.endsWith(".trycloudflare.com");
+            if (aman || url.hostname === "127.0.0.1") k = url.searchParams.get("key");
+        } catch {}
+        if (!/^\w+$/.test(k || "")) { k = null; console.log("Link tidak valid. Salin lengkap sampai ?key=..."); }
+    }
+    rl.close();
+    const agentId = data.agentId || require("crypto").randomBytes(4).toString("hex");
+    save({ ...load(), name, agentId, hub: url.href });
+    await gabung(url.origin, k, agentId, name);
+}
+mulai();
 process.on("SIGINT", () => {
     if (touchShell && !touchShell.killed) touchShell.stdin.end();
     process.exit(0);
