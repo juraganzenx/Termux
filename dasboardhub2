@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// ROBLOX HUB V3 + AUTO PRESS CAPTCHAA - apanel web (diatur dari PC) (Termux + root, Node 18+)
+// ROBLOX HUB V3 - OCR diagnostics (Termux + root, Node 18+)
 
 const fs = require("fs");
 const path = require("path");
@@ -14,8 +14,6 @@ const PACKAGES = [..."uvwxyzsrqp"].map(c => "com.roblox.clien" + c);
 const CHECK_INTERVAL = 10000;  // jeda cek status
 const REJOIN_AFTER = 90000;    // rejoin jika keluar game selama ini
 const JOIN_TIMEOUT = 150000;   // batas tunggu masuk game
-const BATAS_TAHAN_MS = 30000;  // pengaman: lepas tahanan setelah 30 detik
-const TARGET_WORDS = ["press", "katakeduanyaapa"]; // kata kunci captcha untuk ditahan
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const bersih = teks => teks.replace(/[^A-Za-z0-9]/g, "").toLowerCase();
@@ -74,18 +72,8 @@ async function inGame(acc) {
     }
 }
 
-// ---------- ROOT & TOUCH ----------
+// ---------- ROOT ----------
 const su = cmd => execFileSync("su", ["-c", cmd], { stdio: "pipe", maxBuffer: 10 * 1024 * 1024 }).toString().trim();
-
-let touchShell = null;
-let heldTouch = null;
-function sentuh(aksi, { x, y }) {
-    if (!touchShell || touchShell.killed) {
-        touchShell = spawn("su", [], { stdio: ["pipe", "ignore", "ignore"] });
-    }
-    touchShell.stdin.write(`input motionevent ${aksi} ${x} ${y}\n`);
-    heldTouch = aksi === "DOWN" ? { x, y } : null;
-}
 
 function ready() {
     try { su("id"); } catch {
@@ -299,14 +287,13 @@ async function setWebhook(value) {
     return (await notify("✅ Notif Roblox Hub aktif.")) ? "Notif aktif, cek Discord." : "Disimpan, tapi tes gagal.";
 }
 
-// ---------- OCR FULL SCREEN & AUTO PRESS ----------
+// ---------- OCR FULL SCREEN (DIAGNOSTIK SAJA) ----------
+// Tidak melakukan tap/hold otomatis. Screenshot disimpan agar hasil OCR bisa diperiksa.
 const ocrWarnedState = { shown: false };
-const OCR_CONFIDENCE_MIN = 40;
-const PRESS_MISS_LIMIT = 2;
-const PRESS_CHECK_INTERVAL = 500;
-const PRESS_MATCH_RADIUS = 140;
+const OCR_CONFIDENCE_MIN = 20;
+const SCREENSHOT_DIR = path.join(BASE, "screenshots");
+const SCREENSHOT_LATEST = path.join(SCREENSHOT_DIR, "latest.png");
 
-// OCR membaca satu screenshot layar penuh dan mengembalikan semua koordinat kata Press.
 function cariSemuaPress(shotFile) {
     const tsv = execFileSync(
         "tesseract",
@@ -316,67 +303,26 @@ function cariSemuaPress(shotFile) {
 
     const presses = [];
     const words = [];
-
-    for (const baris of tsv.split("\n")) {
-        const k = baris.trim().split("\t");
+    for (const baris of tsv.split("\\n")) {
+        const k = baris.trim().split("\\t");
         if (k.length < 12 || k[0] !== "5" || Number(k[10]) < OCR_CONFIDENCE_MIN) continue;
-
         const teks = bersih(k[11]);
         if (!teks) continue;
-
         const [left, top, width, height] = k.slice(6, 10).map(Number);
-        const word = {
-            teks,
-            x: Math.round(left + width / 2),
-            y: Math.round(top + height / 2)
-        };
+        const word = { teks, x: Math.round(left + width / 2), y: Math.round(top + height / 2), confidence: Math.round(Number(k[10])) };
         words.push(word);
-
-        if (teks === "press") {
-            // Hindari koordinat ganda jika OCR memecah area yang sama.
-            const duplicate = presses.some(p =>
-                Math.hypot(p.x - word.x, p.y - word.y) < 35
-            );
-            if (!duplicate) presses.push({ x: word.x, y: word.y });
+        // Hanya pencatatan diagnostik, bukan pemicu input sentuh.
+        if (/^press$/.test(teks)) {
+            const duplicate = presses.some(p => Math.hypot(p.x - word.x, p.y - word.y) < 35);
+            if (!duplicate) presses.push(word);
         }
     }
-
-    return {
-        presses,
-        text: words.map(w => w.teks).join(" ")
-    };
+    return { presses, words, text: words.map(w => w.teks).join(" ") };
 }
 
 function ambilScreenshot(file) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
     su(`screencap -p '${file}' && chmod 644 '${file}'`);
-}
-
-function pressMasihDiSekitar(presses, target) {
-    return presses.some(p => Math.hypot(p.x - target.x, p.y - target.y) <= PRESS_MATCH_RADIUS);
-}
-
-async function tahanSatuPress(shot, target) {
-    let down = false;
-    let misses = 0;
-    const mulai = Date.now();
-
-    try {
-        sentuh("DOWN", target);
-        down = true;
-        console.log(`[AUTO PRESS] Menahan di ${target.x},${target.y}`);
-
-        while (running && Date.now() - mulai < BATAS_TAHAN_MS && misses < PRESS_MISS_LIMIT) {
-            await sleep(PRESS_CHECK_INTERVAL);
-            ambilScreenshot(shot);
-            const hasil = cariSemuaPress(shot);
-            misses = pressMasihDiSekitar(hasil.presses, target) ? 0 : misses + 1;
-        }
-    } finally {
-        if (down && touchShell && !touchShell.killed) {
-            sentuh("UP", target);
-            console.log(`[AUTO PRESS] Lepas di ${target.x},${target.y}`);
-        }
-    }
 }
 
 async function scan(accounts) {
@@ -385,65 +331,32 @@ async function scan(accounts) {
         work = fs.mkdtempSync(path.join(process.env.HOME, "rbx_tmp."));
         const shot = path.join(work, "screen.png");
         ambilScreenshot(shot);
-
-        const hasilAwal = cariSemuaPress(shot);
+        fs.mkdirSync(SCREENSHOT_DIR, { recursive: true });
+        fs.copyFileSync(shot, SCREENSHOT_LATEST);
+        const hasil = cariSemuaPress(shot);
         const tracked = active.length ? active : accounts;
 
-        if (!hasilAwal.presses.length) {
-            for (const acc of tracked) {
-                if (acc.captcha) {
-                    console.log(`[${acc.username}] Tulisan Press sudah tidak terlihat.`);
-                    acc.offlineSince = null;
-                    acc.needsCheck = false;
-                }
-                acc.captcha = false;
-            }
-            return;
-        }
-
-        const baruTerdeteksi = tracked.some(acc => !acc.captcha);
-        for (const acc of tracked) {
-            acc.captcha = true;
-            acc.needsCheck = true;
-            setStatus(acc, "Menahan Captcha");
-        }
-
-        if (baruTerdeteksi) {
-            console.log(`[AUTO PRESS] Ditemukan ${hasilAwal.presses.length} tulisan Press di layar penuh.`);
-            await notify(`⚠️ Tulisan Press terdeteksi pada layar. Auto-hold berjalan.`);
-        }
-
-        // Sentuh setiap label Press yang terdeteksi, satu per satu.
-        // Satu input motionevent hanya mengendalikan satu titik sentuh pada satu waktu.
-        for (const target of hasilAwal.presses) {
-            if (!running) break;
-            ambilScreenshot(shot);
-            const sekarang = cariSemuaPress(shot);
-            if (!pressMasihDiSekitar(sekarang.presses, target)) continue;
-            await tahanSatuPress(shot, target);
-        }
-
-        // Pemeriksaan akhir seluruh layar: status akun dibersihkan hanya jika semua Press hilang.
-        ambilScreenshot(shot);
-        const hasilAkhir = cariSemuaPress(shot);
-        if (!hasilAkhir.presses.length) {
-            for (const acc of tracked) {
-                acc.captcha = false;
-                acc.offlineSince = null;
-                acc.needsCheck = false;
-            }
-            console.log("[AUTO PRESS] Semua tulisan Press sudah hilang.");
-        } else {
+        if (hasil.presses.length) {
+            console.log(`[OCR] Terbaca ${hasil.presses.length} kata "Press". Koordinat (tengah kotak teks):`);
+            for (const p of hasil.presses) console.log(`  x=${p.x}, y=${p.y}, confidence=${p.confidence}%`);
+            console.log(`[OCR] Teks lain: ${hasil.text || "(kosong)"}`);
             for (const acc of tracked) {
                 acc.captcha = true;
                 acc.needsCheck = true;
-                setStatus(acc, "Perlu dicek");
+                setStatus(acc, "Perlu pemeriksaan manual");
             }
-            console.log(`[AUTO PRESS] Masih ada ${hasilAkhir.presses.length} tulisan Press terdeteksi.`);
+            await notify(`⚠️ OCR mendeteksi tulisan Press di layar. Pemeriksaan manual diperlukan.`);
+        } else {
+            console.log(`[OCR] Tidak menemukan kata Press. Teks terbaca: ${hasil.text || "(tidak ada)"}`);
+            for (const acc of tracked) {
+                acc.captcha = false;
+                if (acc.needsCheck) setStatus(acc, "Perlu pemeriksaan manual");
+            }
         }
+        console.log(`[OCR] Screenshot tersimpan: ${SCREENSHOT_LATEST}`);
     } catch (e) {
         if (!ocrWarnedState.shown) {
-            console.log("[WARN] Pemeriksaan layar gagal. Pastikan root, Tesseract, dan ImageMagick tersedia.");
+            console.log("[WARN] Pemeriksaan OCR gagal. Pastikan root, Tesseract, dan ImageMagick tersedia.");
             console.log(`[OCR DEBUG] ${e.message}`);
             ocrWarnedState.shown = true;
         }
@@ -523,14 +436,6 @@ async function start() {
 function stop() {
     run++;
     running = false;
-    if (touchShell && !touchShell.killed) {
-        if (heldTouch) {
-            try { touchShell.stdin.write(`input motionevent UP ${heldTouch.x} ${heldTouch.y}\n`); } catch {}
-            heldTouch = null;
-        }
-        touchShell.stdin.end();
-        touchShell = null;
-    }
     console.log("Dihentikan.");
 }
 
