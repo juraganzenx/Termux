@@ -303,8 +303,8 @@ function cariSemuaPress(shotFile) {
 
     const presses = [];
     const words = [];
-    for (const baris of tsv.split("\\n")) {
-        const k = baris.trim().split("\\t");
+    for (const baris of tsv.split("\n")) {
+        const k = baris.trim().split("\t");
         if (k.length < 12 || k[0] !== "5" || Number(k[10]) < OCR_CONFIDENCE_MIN) continue;
         const teks = bersih(k[11]);
         if (!teks) continue;
@@ -356,7 +356,7 @@ async function scan(accounts) {
         console.log(`[OCR] Screenshot tersimpan: ${SCREENSHOT_LATEST}`);
     } catch (e) {
         if (!ocrWarnedState.shown) {
-            console.log("[WARN] Pemeriksaan OCR gagal. Pastikan root, Tesseract, dan ImageMagick tersedia.");
+            console.log("[WARN] Pemeriksaan OCR gagal. Pastikan root dan Tesseract tersedia.");
             console.log(`[OCR DEBUG] ${e.message}`);
             ocrWarnedState.shown = true;
         }
@@ -588,52 +588,30 @@ function state() {
     };
 }
 
-// ---------- HALAMAN ----------
-const PAGE = `<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><title>Roblox Hub V2</title>
-<style>body{font-family:sans-serif;background:#111;color:#eee;max-width:640px;margin:auto;padding:16px}
-textarea,input,select,button{font:inherit;padding:8px;margin:4px 0;background:#222;color:#eee;border:1px solid #444;border-radius:6px}
-textarea,input{width:100%;box-sizing:border-box}button{cursor:pointer}td{padding:4px 12px 4px 0}pre{white-space:pre-wrap;color:#999}</style>
-<h2>Roblox Hub V2</h2><p id="info"></p><table id="list"></table>
-<button onclick="send('start')">Mulai</button> <button onclick="send('stop')">Stop</button> <b id="msg"></b>
-<h3>Akun</h3><textarea id="cookies" rows="6"
-placeholder="username1:password1:cookie1&#10;username2:password2:cookie2"
-style="-webkit-text-security:disc"></textarea>
-<button onclick="send('accounts',{text:$('cookies').value})">Tambah akun</button>
-<h3>Server</h3><input id="value" placeholder="Place ID, link game, atau link private server">
-<button onclick="send('server',{value:$('value').value})">Simpan server</button><h3>Notif Discord</h3><input id="hook" type="password" placeholder="Link webhook (kosongkan untuk mematikan)">
-<button onclick="send('webhook',{value:$('hook').value})">Simpan notif</button>
-<pre id="log"></pre>
-<script>
-const key = new URLSearchParams(location.search).get("key");
-const $ = id => document.getElementById(id);
-async function send(name, body) {
-  $("msg").textContent = "Memproses...";
-  try {
-    const r = await fetch("/api/" + name, {method:"POST", headers:{"x-key":key}, body:JSON.stringify(body || {})});
-    const d = await r.json();
-    $("msg").textContent = d.message;
-    if (r.ok && name === "accounts") $("cookies").value = "";
-  } catch { $("msg").textContent = "Tidak tersambung."; }
-  refresh();
+// ---------- CEK DEPENDENSI ----------
+const DEPENDENCIES = [
+    { name: "tesseract", required: true },
+    { name: "sqlite3", required: true },
+    { name: "cloudflared", required: false }
+];
+
+function commandWorks(dep) {
+    try {
+        execFileSync(dep.name, ["--version"], { stdio: "pipe" });
+        return true;
+    } catch {
+        return false;
+    }
 }
-async function refresh() {
-  try {
-    const d = await (await fetch("/api/state", {headers:{"x-key":key}})).json();
-    $("info").textContent = (d.running ? "Berjalan" : "Berhenti") + " | Server: " + d.server;
-    $("list").replaceChildren(...d.accounts.map(a => {
-      const tr = document.createElement("tr");
-      for (const v of [a.name, a.status, "rejoin " + a.rejoins, a.checked === null ? "belum dicek" : "dicek " + a.checked + " dtk lalu"]) tr.insertCell().textContent = v;
-      const del = document.createElement("button");
-      del.textContent = "Hapus";
-      del.onclick = () => { if (confirm("Hapus " + a.name + "?")) send("remove", {userId: a.id}); };
-      tr.insertCell().append(del);
-      return tr;
-    }));
-    $("log").textContent = d.logs.join("\\n");
-  } catch { $("info").textContent = "Tidak tersambung."; }
+
+function pkgAvailable() {
+    try {
+        execFileSync("pkg", ["--version"], { stdio: "pipe" });
+        return true;
+    } catch {
+        return false;
+    }
 }
-refresh(); setInterval(refresh, 5000);
-</script>`;
 
 // ---------- DASHBOARD TERMUX (TANPA WEB SERVER) ----------
 const readline = require("readline/promises");
@@ -693,6 +671,7 @@ async function dashboardTerminal() {
         console.log("[5] Atur Discord Webhook");
         console.log("[6] Mulai bot");
         console.log("[7] Stop bot");
+        console.log("[8] Cek sistem & dependensi");
         console.log("[0] Keluar");
         const pilih = await tanya("\nPilih menu: ");
         try {
@@ -711,26 +690,20 @@ async function dashboardTerminal() {
                 console.log("Perintah mulai dikirim.");
             } else if (pilih === "7") stop();
             else if (pilih === "8") {
-                console.log("Root : " + (() => { try { return su("id").split("\\n")[0]; } catch { return "TIDAK TERSEDIA"; } })());
+                console.log("Root : " + (() => { try { return su("id").split("\n")[0]; } catch { return "TIDAK TERSEDIA"; } })());
                 for (const d of DEPENDENCIES) console.log(`${d.name}: ${commandWorks(d) ? "OK" : "BELUM ADA"}${d.required ? " (wajib)" : " (opsional)"}`);
                 console.log("pkg: " + (pkgAvailable() ? "tersedia" : "tidak ditemukan di PATH"));
             } else if (pilih === "0") {
                 if (running) stop();
                 break;
-            } else console.log("Pilihan tidak valid.");
-        } catch (e) { console.log("[ERROR] " + e.message); }
-        if (pilih !== "0") await tanya("\nTekan Enter untuk kembali ke menu...");
+            } else {
+                console.log("Pilihan tidak valid.");
+            }
+        } catch (e) {
+            console.log("[ERROR] " + e.message);
+        }
     }
     rl.close();
-    process.exit(0);
 }
 
-(async () => {
-    console.log("\n========================================");
-    console.log("       ROBLOX HUB - TERMUX EDITION");
-    console.log("========================================");
-    await dashboardTerminal();
-})().catch(e => {
-    console.error("[FATAL]", e.message);
-    process.exitCode = 1;
-});
+dashboardTerminal();
