@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// ROBLOX HUB V2 + AUTO PRESS CAPTCHA - panel web (diatur dari PC) (Termux + root, Node 18+)
+// ROBLOX HUB V2 1806 + AUTO PRESS CAPTCHA - panel web (diatur dari PC) (Termux + root, Node 18+)
 
 const fs = require("fs");
 const path = require("path");
@@ -296,7 +296,7 @@ async function setWebhook(value) {
 }
 
 // ---------- CEK LAYAR & AUTO PRESS CAPTCHA ----------
-const CAPTCHA_RE = /press\s+and\s+hold|confirm\s+you.?re\s+human/i;
+const CAPTCHA_RE = /press/i;
 let ocrWarned = false;
 
 // Mencari titik tengah teks target pada crop jendela akun, mengembalikan {x, y} layar penuh
@@ -316,8 +316,8 @@ function cariTombolDiGrid(cropFile, offsetX, offsetY) {
         // Bagi 2 karena gambar crop di-resize 200%
         words.push({
             teks,
-            x: offsetX + Math.round((left + width / 2) / 2),
-            y: offsetY + Math.round((top + height / 2) / 2)
+            x: offsetX + Math.round(left + width / 2),
+            y: offsetY + Math.round(top + height / 2)
         });
     }
 
@@ -347,7 +347,7 @@ async function scan(accounts) {
             const offsetY = Math.floor(acc.slot / cols) * ch;
             const crop = path.join(work, `crop_${acc.slot}.png`);
 
-            execFileSync("magick", [shot, "-crop", `${cw}x${ch}+${offsetX}+${offsetY}`, "+repage", "-resize", "200%", "-colorspace", "Gray", crop], { stdio: "pipe" });
+            execFileSync("magick", [shot, "-crop", `${cw}x${ch}+${offsetX}+${offsetY}`, "+repage", "-resize", "100%", "-colorspace", "Gray", crop], { stdio: "pipe" });
 
             const { foundCaptcha, pos } = cariTombolDiGrid(crop, offsetX, offsetY);
 
@@ -368,7 +368,7 @@ async function scan(accounts) {
                         while (running && hilang < 1 && Date.now() - mulai < BATAS_TAHAN_MS) {
                             await sleep(500);
                             su(`screencap -p '${shot}' && chmod 644 '${shot}'`);
-                            execFileSync("magick", [shot, "-crop", `${cw}x${ch}+${offsetX}+${offsetY}`, "+repage", "-resize", "200%", "-colorspace", "Gray", crop], { stdio: "pipe" });
+                            execFileSync("magick", [shot, "-crop", `${cw}x${ch}+${offsetX}+${offsetY}`, "+repage", "-resize", "100%", "-colorspace", "Gray", crop], { stdio: "pipe" });
                             const cekUlang = cariTombolDiGrid(crop, offsetX, offsetY);
                             hilang = cekUlang.foundPress ? 0 : hilang + 1;
                         }
@@ -380,7 +380,7 @@ async function scan(accounts) {
                     // Verifikasi ulang setelah dilepas
                     await sleep(1500);
                     su(`screencap -p '${shot}' && chmod 644 '${shot}'`);
-                    execFileSync("magick", [shot, "-crop", `${cw}x${ch}+${offsetX}+${offsetY}`, "+repage", "-resize", "200%", "-colorspace", "Gray", crop], { stdio: "pipe" });
+                    execFileSync("magick", [shot, "-crop", `${cw}x${ch}+${offsetX}+${offsetY}`, "+repage", "-resize", "100%", "-colorspace", "Gray", crop], { stdio: "pipe" });
                     const hasilAkhir = cariTombolDiGrid(crop, offsetX, offsetY);
 
                     if (!hasilAkhir.foundCaptcha) {
