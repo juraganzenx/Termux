@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// ROBLOX HUB V5 MANUAL REJOIN 1806 + AUTO PRESS CAPTCHA - panel web (diatur dari PC) (Termux + root, Node 18+)
+// ROBLOX HUB V2 1806 + AUTO PRESS CAPTCHA - panel web (diatur dari PC) (Termux + root, Node 18+)
 
 const fs = require("fs");
 const path = require("path");
@@ -191,22 +191,44 @@ function setStatus(acc, status) {
 
 let publicLink = "";
 
+// ---------- TAMPILAN TERMINAL ----------
+const warna = (kode, teks) => `\x1b[${kode}m${teks}\x1b[0m`;
+const garis = () => warna(36, "━".repeat(Math.min(process.stdout.columns || 40, 48)));
+const judul = teks => console.log(`\n${garis()}\n  ${warna("1;36", teks)}\n${garis()}`);
+
 // Jalankan cloudflared dari sini, jadi cukup satu sesi Termux
 function tunnel(key) {
+    console.log(warna(33, "⏳ Menyiapkan link, tunggu sebentar..."));
     const child = spawn("cloudflared",
         ["tunnel", "--url", `http://127.0.0.1:${PORT}`], { stdio: ["ignore", "ignore", "pipe"] });
     process.on("exit", () => child.kill());
-    child.on("error", () => console.log("[WARN] Link PC tidak aktif. Jalankan: pkg install cloudflared"));
+    child.on("error", () => console.log(warna(31, "✖ Link PC tidak aktif. Jalankan: pkg install cloudflared")));
+    let url, timer;
+    const tampil = () => {
+        if (publicLink || !url) return;
+        clearTimeout(timer);
+        publicLink = `${url}/?key=${key}`;
+        judul("✔ Link siap");
+        // Link tanpa bingkai samping supaya mudah disalin
+        console.log(`\n${warna("1;32", publicLink)}\n`);
+        console.log("Buka di browser, atau tempel di HP tambahan.");
+        console.log(warna(33, "Jangan bagikan link ini ke orang lain."));
+        console.log(garis());
+    };
     child.stderr.on("data", data => {
-        if (String(data).includes("status 429")) {
-            console.log("[WARN] Link PC ditolak (429, terlalu sering). Coba lagi nanti.");
+        const teks = String(data);
+        if (teks.includes("status 429")) {
+            console.log(warna(31, "✖ Link ditolak (429, terlalu sering). Coba lagi nanti."));
         }
-        const url = String(data).match(/https:\/\/(?!api\.)[a-z0-9-]+\.trycloudflare\.com/)?.[0];
-        if (url && !publicLink) {
-            publicLink = `${url}/?key=${key}`;
-            console.log(`\nLink PC: ${publicLink}\n`);
+        const temu = teks.match(/https:\/\/(?!api\.)[a-z0-9-]+\.trycloudflare\.com/)?.[0];
+        if (temu && !url) {
+            url = temu;
+            timer = setTimeout(tampil, 30000); // cadangan kalau pesan tersambung tidak terbaca
         }
+        if (teks.includes("Registered tunnel connection")) { tersambung = true; }
+        if (tersambung) tampil();
     });
+    let tersambung = false;
 }
 
 function parseServerLink(text) {
@@ -260,7 +282,7 @@ const logs = [];
 const print = console.log;
 console.log = (...a) => {
     print(...a);
-    logs.push(a.join(" ").replace(/\x07/g, "").replace(/key=\w+/, "key=***").trim());
+    logs.push(a.join(" ").replace(/\x1b\[[\d;]*m|\x07/g, "").replace(/key=\w+/, "key=***").trim());
     if (logs.length > 30) logs.shift();
 };
 
@@ -449,8 +471,6 @@ async function start() {
         await scan(list);
         for (const acc of list) {
             if (id !== run) return;
-            // Hindari bentrok dengan proses Rejoin manual.
-            if (acc.manualRejoin) continue;
             const status = await inGame(acc);
             if (status === null) continue;
             acc.checked = Date.now();
@@ -468,38 +488,17 @@ async function start() {
                 acc.needsCheck = false;
                 continue;
             }
-            if (acc.needsCheck) continue;
-            setStatus(acc, "Di luar game");
+            // Gagal masuk sebelumnya tetap dicoba lagi, tapi jedanya 5 menit
+            const jeda = acc.needsCheck ? 5 * 60000 : REJOIN_AFTER;
+            if (!acc.needsCheck) setStatus(acc, "Di luar game");
             acc.offlineSince ||= Date.now();
-            if (Date.now() - acc.offlineSince >= REJOIN_AFTER) {
+            if (Date.now() - acc.offlineSince >= jeda) {
+                console.log(`[${acc.username}] Rejoin...`);
                 acc.rejoins = (acc.rejoins || 0) + 1;
                 await launch(acc, cfg.server.link, id);
                 acc.offlineSince = null;
             }
         }
-    }
-}
-
-async function manualRejoin(userId) {
-    if (!running) throw new Error("Jalankan monitoring terlebih dahulu sebelum Rejoin.");
-    const acc = active.find(a => String(a.userId) === String(userId));
-    if (!acc) throw new Error("Akun tidak ditemukan atau belum aktif.");
-    if (acc.manualRejoin) throw new Error("Akun ini sedang dalam proses Rejoin.");
-
-    const cfg = load();
-    if (!cfg.server?.link) throw new Error("Server belum diatur.");
-    const id = run;
-    acc.manualRejoin = true;
-    acc.rejoins = (acc.rejoins || 0) + 1;
-    acc.offlineSince = null;
-    acc.needsCheck = false;
-    console.log(`[${acc.username}] Rejoin manual diminta dari dashboard.`);
-    try {
-        await launch(acc, cfg.server.link, id);
-        if (id !== run) throw new Error("Proses dihentikan.");
-        return `Perintah Rejoin untuk ${acc.username} selesai diproses.`;
-    } finally {
-        acc.manualRejoin = false;
     }
 }
 
@@ -654,8 +653,7 @@ function perintah(a, cmd, body) {
             a.waiting.delete(n);
             a.queue = a.queue.filter(c => c.n !== n);
         };
-        // Rejoin dapat menunggu JOIN_TIMEOUT (150 detik).
-        const timer = setTimeout(() => { selesai(); reject(new Error(`${a.name} belum menjawab, cek lagi statusnya.`)); }, 210000);
+        const timer = setTimeout(() => { selesai(); reject(new Error(`${a.name} belum menjawab, cek lagi statusnya.`)); }, 90000);
         a.waiting.set(n, r => { selesai(); r.ok ? resolve({ message: r.message }) : reject(new Error(r.message)); });
         a.queue.push({ n, cmd, body });
     });
@@ -679,7 +677,7 @@ async function gabung(url, key, id, name) {
             if (tersambung !== true) console.log("[+] Tersambung ke HP utama.");
             tersambung = true;
             for (const { n, cmd, body } of commands) {
-                if (!/^(start|stop|accounts|server|remove|webhook|rejoin)$/.test(cmd)) continue;
+                if (!/^(start|stop|accounts|server|remove|webhook)$/.test(cmd)) continue;
                 action(cmd, body).then(
                     message => results.push({ n, ok: true, message }),
                     e => results.push({ n, ok: false, message: e.message }));
@@ -698,8 +696,6 @@ async function action(name, body) {
     if (name === "stop") { stop(); return "Dihentikan."; }
     if (name === "webhook") return setWebhook(body.value);
     if (name === "device-remove") { agents.delete(body.id); return "HP dihapus dari daftar."; }
-    // Rejoin manual boleh dijalankan ketika monitoring aktif.
-    if (name === "rejoin") return manualRejoin(body.userId);
     if (running) throw new Error("Stop dulu sebelum mengubah atau memulai.");
     if (busy) throw new Error("Masih memproses, tunggu sebentar.");
     busy = true;
@@ -849,13 +845,9 @@ async function refresh() {
     $("list").replaceChildren(...d.accounts.map(a => {
       const row = el("div", "acc"), info = el("div", "");
       info.append(el("b", "", a.name), el("br", ""), el("small", "", "Rejoin " + a.rejoins + (a.checked === null ? ", belum dicek" : ", dicek " + a.checked + " dtk lalu")));
-      const rejoin = el("button", "", "Rejoin");
-      rejoin.disabled = !d.running || a.status === "Membuka";
-      rejoin.title = d.running ? "Buka ulang Roblox untuk akun ini" : "Mulai monitoring terlebih dahulu";
-      rejoin.onclick = () => send("rejoin", {userId: a.id});
       const del = el("button", "danger", "Hapus");
       del.onclick = () => { if (confirm("Hapus " + a.name + " di " + devices[i].name + "?")) send("remove", {userId: a.id}); };
-      row.append(info, el("span", "badge " + warna(a.status), a.status), rejoin, del);
+      row.append(info, el("span", "badge " + warna(a.status), a.status), del);
       return row;
     }));
     if (!d.accounts.length) $("list").append(el("p", "dim", "Belum ada akun. Buka Tambah akun untuk mengisinya."));
@@ -891,7 +883,7 @@ require("http").createServer(async (req, res) => {
             return reply(200, [...agents].map(([id, a]) => ({ id, name: a.name })));
         }
         // /api/d/<id>/<perintah> untuk HP tambahan
-        const [, id, cmd] = url.pathname.match(/^\/api\/d\/(\w+)\/(state|start|stop|accounts|server|remove|webhook|rejoin)$/) || [];
+        const [, id, cmd] = url.pathname.match(/^\/api\/d\/(\w+)\/(state|start|stop|accounts|server|remove|webhook)$/) || [];
         const dev = id && agents.get(id);
         if (id && !dev) throw new Error("HP tidak ditemukan.");
         if (cmd === "state") {
@@ -928,7 +920,8 @@ async function mulai() {
         if (done) process.exit(0);
         return value.trim();
     };
-    console.log("1. Buat link (HP utama)\n2. Masukkan link (HP tambahan)");
+    judul("ROBLOX HUB V2");
+    console.log(`  ${warna("1;32", "1")}  Buat link      (HP utama)\n  ${warna("1;32", "2")}  Masukkan link  (HP tambahan)\n`);
     let pilih;
     do pilih = await tanya("Pilih 1/2: "); while (pilih !== "1" && pilih !== "2");
     if (pilih === "1") { rl.close(); return utama(); }
