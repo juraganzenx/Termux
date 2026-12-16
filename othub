@@ -1,925 +1,185 @@
 #!/usr/bin/env node
-// ROBLOX HUB V4 1806 + AUTO PRESS CAPTCHA - panel web (diatur dari PC) (Termux + root, Node 18+)
+"use strict";
+
+/*
+ * Roblox Hub V5 - Rejoin Fix Patcher
+ * Usage:
+ *   node fix-rejoin.js "HUB DASHBOARD.js"
+ *
+ * Makes a backup beside the original file, then patches launch() and the
+ * monitoring loop. It does not print or modify account cookies/config.json.
+ */
 
 const fs = require("fs");
 const path = require("path");
-const { execFileSync, spawn } = require("child_process");
 
-const BASE = path.join(process.env.HOME, ".roblox_dashboard");
-const CONFIG = path.join(BASE, "config.json");
-
-// Urutan slot: akun 1 = clienu, akun 2 = clienv, dst
-const PACKAGES = [..."uvwxyzsrqp"].map(c => "com.roblox.clien" + c);
-
-const CHECK_INTERVAL = 10000;  // jeda cek status
-const REJOIN_AFTER = 90000;    // rejoin jika keluar game selama ini
-const JOIN_TIMEOUT = 150000;   // batas tunggu masuk game
-const BATAS_TAHAN_MS = 30000;  // pengaman: lepas tahanan setelah 30 detik
-const TARGET_WORDS = ["press", "katakeduanyaapa"]; // kata kunci captcha untuk ditahan
-
-const sleep = ms => new Promise(r => setTimeout(r, ms));
-const bersih = teks => teks.replace(/[^A-Za-z0-9]/g, "").toLowerCase();
-
-// ---------- CONFIG ----------
-function load() {
-    try {
-        return JSON.parse(fs.readFileSync(CONFIG, "utf8"));
-    } catch (e) {
-        if (e.code !== "ENOENT") {
-            console.log("[!] config.json rusak: " + e.message);
-            process.exit(1);
-        }
-        return { accounts: [], server: null };
-    }
+const target = process.argv[2];
+if (!target) {
+  console.error('Cara pakai: node fix-rejoin.js "HUB DASHBOARD.js"');
+  process.exit(1);
+}
+const file = path.resolve(target);
+if (!fs.existsSync(file)) {
+  console.error("[!] File tidak ditemukan:", file);
+  process.exit(1);
 }
 
-function save(cfg) {
-    fs.mkdirSync(BASE, { recursive: true, mode: 0o700 });
-    fs.writeFileSync(CONFIG, JSON.stringify(cfg, null, 2), { mode: 0o600 });
+let src = fs.readFileSync(file, "utf8");
+const original = src;
+
+function replaceBetween(startMarker, endMarker, replacement, label) {
+  const start = src.indexOf(startMarker);
+  if (start < 0) throw new Error("Bagian awal tidak ditemukan: " + label);
+  const end = src.indexOf(endMarker, start);
+  if (end < 0) throw new Error("Bagian akhir tidak ditemukan: " + label);
+  src = src.slice(0, start) + replacement + src.slice(end);
 }
 
-// ---------- ROBLOX API ----------
-async function api(url, cookie, body) {
-    const headers = { Cookie: ".ROBLOSECURITY=" + cookie };
-    if (body) headers["Content-Type"] = "application/json";
-    const opt = () => ({
-        method: body ? "POST" : "GET",
-        headers,
-        body: body && JSON.stringify(body),
-        signal: AbortSignal.timeout(10000)
-    });
+const launchStart = "async function launch(acc, link, id) {";
+const launchEnd = "\n// ---------- LOG ----------";
 
-    let res = await fetch(url, opt());
-    const token = res.headers.get("x-csrf-token");
-    if (res.status === 403 && token) {
-        headers["x-csrf-token"] = token;
-        res = await fetch(url, opt());
-    }
-    if (!res.ok) throw Object.assign(new Error("HTTP " + res.status), { status: res.status });
-    return res.json();
-}
-
-const whoami = cookie => api("https://users.roblox.com/v1/users/authenticated", cookie);
-
-async function inGame(acc) {
-    try {
-        const data = await api("https://presence.roblox.com/v1/presence/users",
-            acc.cookie, { userIds: [acc.userId] });
-        const p = data.userPresences?.[0];
-        return p ? p.userPresenceType === 2 : null;
-    } catch (e) {
-        console.log(`[${acc.username}] Gagal cek status: ${e.message}`);
-        return null;
-    }
-}
-
-// ---------- ROOT & TOUCH ----------
-const su = cmd => execFileSync("su", ["-c", cmd], { stdio: "pipe", maxBuffer: 10 * 1024 * 1024 }).toString().trim();
-
-let touchShell = null;
-function sentuh(aksi, { x, y }) {
-    if (!touchShell || touchShell.killed) {
-        touchShell = spawn("su", [], { stdio: ["pipe", "ignore", "ignore"] });
-    }
-    touchShell.stdin.write(`input motionevent ${aksi} ${x} ${y}\n`);
-}
-
-function ready() {
-    try { su("id"); } catch { console.log("[!] Root tidak tersedia."); return false; }
-    try { execFileSync("sqlite3", ["-version"], { stdio: "pipe" }); }
-    catch { console.log("[!] SQLite belum ada. Jalankan: pkg install sqlite"); return false; }
-    return true;
-}
-
-// ---------- INJECT ----------
-function inject(acc) {
-    const db = `/data/data/${acc.package}/app_webview/Default/Cookies`;
-    const work = fs.mkdtempSync(path.join(process.env.HOME, "rbx_tmp."));
-    const tmp = path.join(work, "Cookies");
-
-    try {
-        su(`am force-stop ${acc.package}`);
-        try { su(`[ -f '${db}' ]`); }
-        catch { throw new Error("database tidak ada, buka Roblox ini minimal sekali"); }
-
-        const uid = su(`stat -c %u /data/data/${acc.package}`);
-        su(`cp '${db}' '${tmp}' && chmod 666 '${tmp}'`);
-
-        // Waktu format Chrome (mikrodetik sejak 1601)
-        const now = (BigInt(Date.now()) + 11644473600000n) * 1000n;
-        const expires = now + 31536000000000n; // +1 tahun
-        const value = acc.cookie.replace(/'/g, "''");
-
-        const sql = `.timeout 5000
-BEGIN;
-DELETE FROM cookies WHERE name='.ROBLOSECURITY';
-INSERT INTO cookies (creation_utc, top_frame_site_key, host_key, name, value,
-  encrypted_value, path, expires_utc, is_secure, is_httponly, last_access_utc,
-  has_expires, is_persistent, priority, samesite, source_scheme, source_port, is_same_party)
-VALUES (${now}, '', '.roblox.com', '.ROBLOSECURITY', '${value}',
-  X'', '/', ${expires}, 1, 1, ${now}, 1, 1, 1, 0, 2, 443, 0);
-COMMIT;
-`;
-        execFileSync("sqlite3", ["-bail", tmp], { input: sql, stdio: "pipe" });
-
-        su(`cp '${tmp}' '${db}' && rm -f '${db}-journal' '${db}-wal' '${db}-shm' && ` +
-           `chown ${uid}:${uid} '${db}' && chmod 600 '${db}'`);
-
-        console.log(`[+] Inject sukses: ${acc.username} -> ${acc.package}`);
-        return true;
-    } catch (e) {
-        // Jangan cetak perintah/SQL supaya cookie tidak bocor ke layar
-        const detail = e.stderr?.toString().trim() || e.message;
-        console.log(`[!] Inject gagal (${acc.username}): ${detail.split("\n")[0]}`);
-        return false;
-    } finally {
-        fs.rmSync(work, { recursive: true, force: true });
-    }
-}
-
-// ---------- GRID ----------
-function screenSize() {
-    // cur= mengikuti rotasi layar saat ini
-    const m = su("dumpsys window displays").match(/cur=(\d+)x(\d+)/)
-        || su("wm size").match(/(\d+)x(\d+)/);
-    return [Number(m[1]), Number(m[2])];
-}
-
-// Posisi jendela disimpan clone (App Cloner) di preferences.
-// Ditulis saat Roblox mati, sebelum dibuka lagi.
-function arrange(acc) {
-    const file = `/data/data/${acc.package}/shared_prefs/${acc.package}_preferences.xml`;
-    let work;
-    try {
-        const [w, h] = screenSize();
-        const cols = Math.ceil(Math.sqrt(acc.total));
-        const rows = Math.ceil(acc.total / cols);
-        const cw = Math.floor(w / cols);
-        const ch = Math.floor(h / rows);
-        const x = (acc.slot % cols) * cw;
-        const y = Math.floor(acc.slot / cols) * ch;
-        const pos = { left: x, top: y, right: x + cw, bottom: y + ch };
-
-        let xml = su(`cat '${file}'`);
-        for (const [side, value] of Object.entries(pos)) {
-            const re = new RegExp(`(name="app_cloner_current_window_${side}" value=")-?\\d+(")`);
-            if (!re.test(xml)) {
-                return console.log(`[${acc.username}] Setelan jendela belum ada. Buka dan geser jendelanya sekali.`);
-            }
-            xml = xml.replace(re, `$1${value}$2`);
-        }
-
-        work = fs.mkdtempSync(path.join(process.env.HOME, "rbx_tmp."));
-        const tmp = path.join(work, "prefs.xml");
-        fs.writeFileSync(tmp, xml + "\n", { mode: 0o600 });
-        // cat > menjaga pemilik dan izin file asli
-        su(`cat '${tmp}' > '${file}'`);
-    } catch (e) {
-        const detail = e.stderr?.toString().trim() || e.message;
-        console.log(`[${acc.username}] Gagal rapikan: ${detail.split("\n")[0]}`);
-    } finally {
-        if (work) fs.rmSync(work, { recursive: true, force: true });
-    }
-}
-
-const PORT = Number(process.env.PORT) || 3000;
-
-function setStatus(acc, status) {
-    if (acc.status !== status) acc.since = Date.now();
-    acc.status = status;
-}
-
-let publicLink = "";
-
-// Jalankan cloudflared dari sini, jadi cukup satu sesi Termux
-function tunnel(key) {
-    const child = spawn("cloudflared",
-        ["tunnel", "--url", `http://127.0.0.1:${PORT}`], { stdio: ["ignore", "ignore", "pipe"] });
-    process.on("exit", () => child.kill());
-    child.on("error", () => console.log("[WARN] Link PC tidak aktif. Jalankan: pkg install cloudflared"));
-    child.stderr.on("data", data => {
-        if (String(data).includes("status 429")) {
-            console.log("[WARN] Link PC ditolak (429, terlalu sering). Coba lagi nanti.");
-        }
-        const url = String(data).match(/https:\/\/(?!api\.)[a-z0-9-]+\.trycloudflare\.com/)?.[0];
-        if (url && !publicLink) {
-            publicLink = `${url}/?key=${key}`;
-            console.log(`\nLink PC: ${publicLink}\n`);
-        }
-    });
-}
-
-function parseServerLink(text) {
-    try {
-        const url = new URL(text);
-        if (!/(^|\.)roblox\.com$/.test(url.hostname)) return null;
-        const safe = v => v && /^[\w-]+$/.test(v) ? v : null;
-
-        const share = safe(url.searchParams.get("code"));
-        if (share) return `https://www.roblox.com/share?code=${share}&type=Server`;
-
-        const linkCode = safe(url.searchParams.get("privateServerLinkCode"));
-        const place = url.pathname.match(/\/games\/(\d+)/)?.[1];
-        if (linkCode && place) return `roblox://placeId=${place}&linkCode=${linkCode}`;
-    } catch {}
-    return null;
-}
-
-async function launch(acc, link, id) {
-    console.log(`\n[${acc.username}] Membuka Roblox...`);
+const fixedLaunch = `async function launch(acc, link, id) {
+    console.log(\`\\n[\${acc.username}] Membuka Roblox...\`);
     setStatus(acc, "Membuka");
     acc.captcha = false;
+    acc.needsCheck = false;
+
     try {
-        su(`am force-stop ${acc.package}`);
+        su(\`am force-stop \${acc.package}\`);
         await sleep(3000);
+        if (id !== run) return false;
+
         arrange(acc);
-        su(`am start -a android.intent.action.VIEW -d '${link}' -p ${acc.package}`);
+        su(\`am start -a android.intent.action.VIEW -d '\${link}' -p \${acc.package}\`);
     } catch (e) {
-        console.log(`[${acc.username}] Gagal launch.`);
-        return;
+        console.log(\`[\${acc.username}] Gagal launch: \${e.message}\`);
+        acc.needsCheck = false;
+        acc.offlineSince = Date.now();
+        setStatus(acc, "Di luar game");
+        return false;
     }
 
     const end = Date.now() + JOIN_TIMEOUT;
     while (Date.now() < end && id === run) {
         await sleep(CHECK_INTERVAL);
+        if (id !== run) return false;
+
         await scan([acc]);
-        if (!acc.captcha && await inGame(acc)) {
+        if (acc.captcha) continue;
+
+        const status = await inGame(acc);
+        if (status === true) {
             setStatus(acc, "In game");
-            return console.log(`[${acc.username}] ✅ Masuk game`);
+            acc.offlineSince = null;
+            acc.needsCheck = false;
+            acc.wasInGame = true;
+            console.log(\`[\${acc.username}] ✅ Masuk game\`);
+            return true;
         }
     }
-    if (id !== run) return;
-    acc.needsCheck = true;
-    setStatus(acc, "Perlu dicek");
-    if (!acc.captcha) notify(`⚠️ ${acc.username} belum masuk game, mungkin ada captcha. Cek Redfinger.`);
-    console.log(`\x07[${acc.username}] ⚠️ Perlu dicek manual, jendela dibiarkan terbuka.`);
-}
 
-// ---------- LOG ----------
-const logs = [];
-const print = console.log;
-console.log = (...a) => {
-    print(...a);
-    logs.push(a.join(" ").replace(/\x07/g, "").replace(/key=\w+/, "key=***").trim());
-    if (logs.length > 30) logs.shift();
-};
+    if (id !== run) return false;
 
-// ---------- NOTIF DISCORD ----------
-async function notify(text) {
-    const { webhook: url, name } = load();
-    if (name) text = `[${name}] ${text}`;
-    if (!url) return false;
-    try {
-        const res = await fetch(url, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ content: text }),
-            signal: AbortSignal.timeout(10000)
-        });
-        if (!res.ok) throw new Error("HTTP " + res.status);
-        return true;
-    } catch (e) {
-        console.log("[WARN] Notif gagal: " + e.message);
+    // Captcha/manual check remains a separate state; other launch failures
+    // must remain eligible for another automatic rejoin.
+    if (acc.captcha) {
+        acc.needsCheck = true;
+        setStatus(acc, "Perlu dicek");
+        console.log(\`[\${acc.username}] Captcha perlu diperiksa secara manual.\`);
         return false;
     }
+
+    acc.needsCheck = false;
+    acc.offlineSince = Date.now();
+    setStatus(acc, "Di luar game");
+    console.log(\`[\${acc.username}] Belum masuk game. Rejoin otomatis akan dicoba kembali setelah 90 detik.\`);
+    notify(\`⚠️ \${acc.username} belum berhasil masuk game. Rejoin otomatis akan dicoba kembali.\`);
+    return false;
 }
+`;
 
-async function setWebhook(value) {
-    const url = String(value || "").trim();
-    if (url && !/^https:\/\/(ptb\.|canary\.)?discord(app)?\.com\/api\/webhooks\/\d+\/[\w-]+$/.test(url)) {
-        throw new Error("Itu bukan link webhook Discord.");
-    }
-    const cfg = load();
-    cfg.webhook = url;
-    save(cfg);
-    if (!url) return "Notif dimatikan.";
-    return (await notify("✅ Notif Roblox Hub aktif.")) ? "Notif aktif, cek Discord." : "Disimpan, tapi tes gagal.";
-}
+replaceBetween(launchStart, launchEnd, fixedLaunch + launchEnd, "fungsi launch");
 
-// ---------- CEK LAYAR & AUTO PRESS CAPTCHA ----------
-const CAPTCHA_RE = /press/i;
-let ocrWarned = false;
+const monitorStart = '    console.log("Monitoring berjalan, cek tiap 10 detik.");';
+const monitorEnd = "\n}\n\nfunction stop()";
 
-// Mencari titik tengah teks target pada crop jendela akun, mengembalikan {x, y} layar penuh
-function cariTombolDiGrid(cropFile, offsetX, offsetY) {
-    const tsv = execFileSync("tesseract", [cropFile, "stdout", "-l", "eng", "--oem", "1", "--psm", "11", "tsv"], { stdio: "pipe" }).toString();
-
-    let fullText = "";
-    const words = [];
-
-    for (const baris of tsv.split("\n")) {
-        const k = baris.trim().split("\t");
-        if (k.length < 12 || k[0] !== "5" || Number(k[10]) < 40) continue;
-        const teks = bersih(k[11]);
-        if (!teks) continue;
-        fullText += teks + " ";
-        const [left, top, width, height] = k.slice(6, 10).map(Number);
-        // Bagi 2 karena gambar crop di-resize 200%
-        words.push({
-            teks,
-            x: offsetX + Math.round(left + width / 2),
-            y: offsetY + Math.round(top + height / 2)
-        });
-    }
-
-    const foundCaptcha = CAPTCHA_RE.test(fullText);
-        const targetWord = words.find(w => w.teks === "press");
-        
-        return {
-            foundCaptcha,
-            foundPress: words.some(w => w.teks === "press"),
-            pos: targetWord ? { x: targetWord.x, y: targetWord.y } : null
-        };
-}
-
-async function scan(accounts) {
-    let work;
-    try {
-        work = fs.mkdtempSync(path.join(process.env.HOME, "rbx_tmp."));
-        const shot = path.join(work, "screen.png");
-        su(`screencap -p '${shot}' && chmod 644 '${shot}'`);
-        const [w, h] = screenSize();
-
-        for (const acc of accounts) {
-            const cols = Math.ceil(Math.sqrt(acc.total));
-            const cw = Math.floor(w / cols);
-            const ch = Math.floor(h / Math.ceil(acc.total / cols));
-            const offsetX = (acc.slot % cols) * cw;
-            const offsetY = Math.floor(acc.slot / cols) * ch;
-            const crop = path.join(work, `crop_${acc.slot}.png`);
-
-            execFileSync("magick", [shot, "-crop", `${cw}x${ch}+${offsetX}+${offsetY}`, "+repage", "-resize", "100%", "-colorspace", "Gray", crop], { stdio: "pipe" });
-
-            const { foundCaptcha, pos } = cariTombolDiGrid(crop, offsetX, offsetY);
-
-            if (foundCaptcha) {
-                if (!acc.captcha) {
-                    console.log(`[${acc.username}] ⚠️ Terlihat "Press and hold", mencoba menahan otomatis...`);
-                    setStatus(acc, "Menahan Captcha");
-                }
-                acc.captcha = true;
-
-                if (pos) {
-                    console.log(`[${acc.username}] Menahan di ${pos.x},${pos.y}`);
-                    try {
-                        sentuh("DOWN", pos);
-                        const mulai = Date.now();
-                        let hilang = 0;
-
-                        while (running && hilang < 1 && Date.now() - mulai < BATAS_TAHAN_MS) {
-                            await sleep(500);
-                            su(`screencap -p '${shot}' && chmod 644 '${shot}'`);
-                            execFileSync("magick", [shot, "-crop", `${cw}x${ch}+${offsetX}+${offsetY}`, "+repage", "-resize", "100%", "-colorspace", "Gray", crop], { stdio: "pipe" });
-                            const cekUlang = cariTombolDiGrid(crop, offsetX, offsetY);
-                            hilang = cekUlang.foundPress ? 0 : hilang + 1;
-                        }
-                    } finally {
-                        sentuh("UP", pos);
-                        console.log(`[${acc.username}] Tahanan dilepas.`);
-                    }
-
-                    // Verifikasi ulang setelah dilepas
-                    await sleep(1500);
-                    su(`screencap -p '${shot}' && chmod 644 '${shot}'`);
-                    execFileSync("magick", [shot, "-crop", `${cw}x${ch}+${offsetX}+${offsetY}`, "+repage", "-resize", "100%", "-colorspace", "Gray", crop], { stdio: "pipe" });
-                    const hasilAkhir = cariTombolDiGrid(crop, offsetX, offsetY);
-
-                    if (!hasilAkhir.foundCaptcha) {
-                        console.log(`[${acc.username}] ✅ Captcha berhasil dilewati!`);
-                        acc.captcha = false;
-                        acc.offlineSince = null;
-                        acc.needsCheck = false;
-                    } else {
-                        setStatus(acc, "Perlu dicek");
-                        await notify(`⚠️ ${acc.username} gagal auto-hold "Press and hold". Cek Redfinger.`);
-                    }
-                } else {
-                    setStatus(acc, "Perlu dicek");
-                    await notify(`⚠️ ${acc.username} kena "Press and hold" (koordinat tidak terbaca). Cek Redfinger.`);
-                }
-            } else {
-                if (acc.captcha) acc.offlineSince = null;
-                acc.captcha = false;
-            }
-        }
-    } catch (e) {
-        if (!ocrWarned) console.log("[WARN] Cek layar tidak jalan. Jalankan: pkg install tesseract imagemagick");
-        ocrWarned = true;
-    } finally {
-        if (work) fs.rmSync(work, { recursive: true, force: true });
-    }
-}
-
-// ---------- MULAI / STOP ----------
-let run = 0;          // berubah setiap Mulai/Stop
-let running = false;
-let active = [];
-
-async function start() {
-    const cfg = load();
-    if (!cfg.accounts.length) throw new Error("Akun belum diisi.");
-    if (!cfg.server) throw new Error("Place ID / link PS belum diisi.");
-    if (!ready()) throw new Error("Root atau SQLite tidak tersedia.");
-    const id = ++run;
-    running = true;
-    active = [];
-
-    const list = [];
-    for (const acc of cfg.accounts) {
-        try { await whoami(acc.cookie); }
-        catch (e) {
-            if (e.status === 401) { console.log(`[WARN] Cookie ${acc.username} mati, dilewati.`); continue; }
-        }
-        if (id !== run) return;
-        if (!acc.injected) { acc.injected = inject(acc); save({ ...load(), accounts: cfg.accounts }); }
-        if (acc.injected) list.push(acc);
-    }
-    list.forEach((acc, i) => Object.assign(acc, { slot: i, total: list.length }));
-    active = list;
-    if (!list.length) { running = false; return console.log("[!] Tidak ada akun yang bisa dijalankan."); }
-
-    for (const acc of list) {
-        if (id !== run) return;
-        await launch(acc, cfg.server.link, id);
-    }
-    if (id !== run) return;
-    console.log("Monitoring berjalan, cek tiap 10 detik.");
+const fixedMonitor = `    console.log("Monitoring berjalan, cek tiap 10 detik.");
     while (id === run) {
         await sleep(CHECK_INTERVAL);
+        if (id !== run) return;
+
         await scan(list);
+
         for (const acc of list) {
             if (id !== run) return;
+
             const status = await inGame(acc);
+            // Presence API error/timeout is unknown, not an offline signal.
             if (status === null) continue;
+
             acc.checked = Date.now();
+
             if (acc.captcha) {
                 setStatus(acc, "Perlu dicek");
                 continue;
             }
-            if (acc.wasInGame !== status) {
-                console.log(`[${acc.username}] ${status ? "Di dalam game" : "Keluar dari game, rejoin jika 90 detik belum kembali"}`);
-                acc.wasInGame = status;
-            }
-            if (status) {
-                setStatus(acc, "In game");
+
+            if (status === true) {
+                if (acc.wasInGame !== true) {
+                    console.log(\`[\${acc.username}] Di dalam game\`);
+                }
+                acc.wasInGame = true;
                 acc.offlineSince = null;
                 acc.needsCheck = false;
+                setStatus(acc, "In game");
                 continue;
             }
-            if (acc.needsCheck) continue;
+
+            if (acc.wasInGame !== false) {
+                console.log(\`[\${acc.username}] Keluar dari game, rejoin jika 90 detik belum kembali\`);
+            }
+            acc.wasInGame = false;
+
+            // needsCheck must not permanently block rejoin after a normal
+            // launch timeout. Captcha is handled by the branch above.
+            acc.needsCheck = false;
             setStatus(acc, "Di luar game");
-            acc.offlineSince ||= Date.now();
-            if (Date.now() - acc.offlineSince >= REJOIN_AFTER) {
-                acc.rejoins = (acc.rejoins || 0) + 1;
-                await launch(acc, cfg.server.link, id);
-                acc.offlineSince = null;
-            }
+
+            if (!acc.offlineSince) acc.offlineSince = Date.now();
+
+            const elapsed = Date.now() - acc.offlineSince;
+            if (elapsed < REJOIN_AFTER) continue;
+
+            console.log(\`[\${acc.username}] Offline \${Math.floor(elapsed / 1000)} detik. Memulai rejoin...\`);
+            acc.rejoins = (acc.rejoins || 0) + 1;
+
+            // launch() sets a fresh offlineSince if it fails. Do not erase it
+            // here; doing so restarts the timer and can postpone retries.
+            await launch(acc, cfg.server.link, id);
+            if (id !== run) return;
         }
-    }
+    }`;
+
+replaceBetween(monitorStart, monitorEnd, fixedMonitor + monitorEnd, "monitoring loop");
+
+if (src === original) {
+  console.error("[!] Tidak ada perubahan yang dibuat.");
+  process.exit(1);
 }
 
-function stop() {
-    run++;
-    running = false;
-    if (touchShell && !touchShell.killed) {
-        touchShell.stdin.end();
-        touchShell = null;
-    }
-    console.log("Dihentikan.");
+// Syntax-check before writing, using Node's parser without executing the script.
+try {
+  new Function(src);
+} catch (e) {
+  console.error("[!] Hasil patch gagal pemeriksaan sintaks:", e.message);
+  process.exit(1);
 }
 
-// ---------- AKSI DARI PANEL ----------
+const backup = file + ".before-rejoin-fix.bak";
+if (!fs.existsSync(backup)) fs.copyFileSync(file, backup);
+fs.writeFileSync(file, src, "utf8");
 
-async function addAccounts(text) {
-    const lines = String(text)
-        .split(/\r?\n/)
-        .map(l => l.trim())
-        .filter(Boolean);
-
-    if (!lines.length) throw new Error("Paste data akun dulu.");
-
-    const parsed = lines.map((line, i) => {
-        const first = line.indexOf(":");
-        const second = line.indexOf(":", first + 1);
-
-        if (first < 1 || second < 0 || second === line.length - 1) {
-            throw new Error(
-                `Format baris ${i + 1} salah. Gunakan username:password:cookie`
-            );
-        }
-
-        const username = line.slice(0, first).trim();
-        const cookie = line.slice(second + 1)
-            .trim()
-            .replace(/^\.ROBLOSECURITY=/, "")
-            .replace(/^["']|["';]+$/g, "");
-
-        if (!username || !cookie) {
-            throw new Error(`Data baris ${i + 1} tidak lengkap.`);
-        }
-
-        return { username, cookie };
-    });
-
-    const cfg = load();
-    const changed = new Map();
-
-    // Verifikasi seluruh cookie sebelum menyimpan
-    for (const [i, item] of parsed.entries()) {
-        let user;
-
-        try {
-            user = await whoami(item.cookie);
-        } catch (e) {
-            throw new Error(
-                `Cookie baris ${i + 1} (${item.username}) gagal diverifikasi.`
-            );
-        }
-
-        let acc = cfg.accounts.find(a => a.userId === user.id);
-
-        if (!acc) {
-            const pkg = PACKAGES.find(
-                p => !cfg.accounts.some(a => a.package === p)
-            );
-
-            if (!pkg) {
-                throw new Error("Semua package sudah terpakai.");
-            }
-
-            acc = { package: pkg };
-            cfg.accounts.push(acc);
-        }
-
-        Object.assign(acc, {
-            username: user.name,
-            userId: user.id,
-            cookie: item.cookie,
-            injected: false
-        });
-
-        changed.set(user.id, acc);
-    }
-
-    cfg.accounts.sort(
-        (a, b) => PACKAGES.indexOf(a.package) -
-                  PACKAGES.indexOf(b.package)
-    );
-
-    if (ready()) {
-        for (const acc of changed.values()) {
-            acc.injected = inject(acc);
-        }
-    }
-
-    save(cfg);
-
-    return `${changed.size} akun berhasil diproses.`;
-}
-
-
-function removeAccount(userId) {
-    const cfg = load();
-    cfg.accounts = cfg.accounts.filter(a => a.userId !== userId);
-    save(cfg);
-    return "Akun dihapus dari daftar.";
-}
-
-// Jenis server dikenali otomatis dari isinya
-function setServer({ value }) {
-    let text = String(value || "").trim();
-    if (/^(www\.)?roblox\.com\//i.test(text)) text = "https://" + text;
-    let type = "private";
-    let link = parseServerLink(text);
-    if (!link) {
-        const id = text.match(/^(\d+)$/)?.[1]
-            || text.match(/^https:\/\/(?:www\.|web\.)?roblox\.com\/(?:[a-z-]+\/)?games\/(\d+)/i)?.[1];
-        if (!id) throw new Error("Isi Place ID, link game, atau link private server.");
-        type = "public";
-        link = `https://www.roblox.com/games/start?placeId=${id}`;
-    }
-    const cfg = load();
-    cfg.server = { type, link };
-    save(cfg);
-    return `Server ${type} disimpan.`;
-}
-
-// ---------- MULTI HP ----------
-// HP tambahan yang melapor ke HP utama (disimpan di memori saja)
-const agents = new Map();
-const online = a => a && Date.now() - a.seen < 15000;
-let nomor = 0;
-
-// Dari HP tambahan: terima status + hasil perintah, balas dengan perintah baru
-function lapor({ id, name, state, results }) {
-    if (!/^\w+$/.test(id)) throw new Error("ID tidak valid.");
-    const a = agents.get(id) || { queue: [], waiting: new Map() };
-    agents.set(id, a);
-    Object.assign(a, { name: String(name).slice(0, 30), state, seen: Date.now() });
-    for (const r of results || []) a.waiting.get(r.n)?.(r);
-    return { commands: a.queue.splice(0) };
-}
-
-function perintah(a, cmd, body) {
-    if (!online(a)) throw new Error("HP itu sedang offline.");
-    const n = ++nomor;
-    return new Promise((resolve, reject) => {
-        const selesai = () => {
-            clearTimeout(timer);
-            a.waiting.delete(n);
-            a.queue = a.queue.filter(c => c.n !== n);
-        };
-        const timer = setTimeout(() => { selesai(); reject(new Error(`${a.name} belum menjawab, cek lagi statusnya.`)); }, 90000);
-        a.waiting.set(n, r => { selesai(); r.ok ? resolve({ message: r.message }) : reject(new Error(r.message)); });
-        a.queue.push({ n, cmd, body });
-    });
-}
-
-// Mode HP tambahan: tidak membuat link, hanya menghubungi HP utama
-async function gabung(url, key, id, name) {
-    let results = [], tersambung = null;
-    console.log(`Menyambung sebagai "${name}"... (Ctrl+C untuk keluar)`);
-    while (true) {
-        const kirim = results.splice(0);
-        try {
-            const res = await fetch(url + "/api/agent", {
-                method: "POST",
-                headers: { "x-key": key },
-                body: JSON.stringify({ id, name, state: state(), results: kirim }),
-                signal: AbortSignal.timeout(10000)
-            });
-            if (!res.ok) throw new Error("HTTP " + res.status);
-            const { commands } = await res.json();
-            if (tersambung !== true) console.log("[+] Tersambung ke HP utama.");
-            tersambung = true;
-            for (const { n, cmd, body } of commands) {
-                if (!/^(start|stop|accounts|server|remove|webhook)$/.test(cmd)) continue;
-                action(cmd, body).then(
-                    message => results.push({ n, ok: true, message }),
-                    e => results.push({ n, ok: false, message: e.message }));
-            }
-        } catch (e) {
-            results.unshift(...kirim);
-            if (tersambung !== false) console.log("[!] Belum tersambung (" + e.message + "). Mencoba terus. Cek link dan HP utama.");
-            tersambung = false;
-        }
-        await sleep(3000);
-    }
-}
-
-let busy = false;
-async function action(name, body) {
-    if (name === "stop") { stop(); return "Dihentikan."; }
-    if (name === "webhook") return setWebhook(body.value);
-    if (name === "device-remove") { agents.delete(body.id); return "HP dihapus dari daftar."; }
-    if (running) throw new Error("Stop dulu sebelum mengubah atau memulai.");
-    if (busy) throw new Error("Masih memproses, tunggu sebentar.");
-    busy = true;
-    try {
-        if (name === "accounts") return await addAccounts(body.text);
-        if (name === "server") return setServer(body);
-        if (name === "remove") return removeAccount(body.userId);
-        if (name === "start") {
-            start().catch(e => { running = false; console.log("[!] " + e.message); });
-            return "Memulai...";
-        }
-        throw new Error("Aksi tidak dikenal.");
-    } finally { busy = false; }
-}
-
-function state() {
-    const cfg = load();
-    return {
-        running,
-        server: cfg.server?.type || "belum diisi",
-        logs,
-        accounts: cfg.accounts.map(c => {
-            const a = active.find(x => x.userId === c.userId) || {};
-            return { id: c.userId, name: c.username, status: running ? a.status || "Menunggu" : "Berhenti", rejoins: a.rejoins || 0,
-                checked: a.checked ? Math.round((Date.now() - a.checked) / 1000) : null };
-        })
-    };
-}
-
-// ---------- HALAMAN ----------
-const PAGE = `<!doctype html><html lang="id"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Roblox Hub V2</title>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Outfit:wght@400;500;700&display=swap">
-<style>
-:root{color-scheme:light dark;--bg:#eef1f8;--card:#fff;--text:#172038;--dim:#66708c;--line:#d8deec;--accent:#4a5cf0;--ok:#0f9f6e;--warn:#b87400;--bad:#d63b55}
-@media(prefers-color-scheme:dark){:root{--bg:#10162a;--card:#19213a;--text:#e8ecf8;--dim:#98a3c3;--line:#2c3658;--accent:#7c8bff;--ok:#3ddc9a;--warn:#ffc04d;--bad:#ff7187}}
-*{box-sizing:border-box}
-body{font:15px/1.5 Outfit,system-ui,sans-serif;background:var(--bg);color:var(--text);max-width:860px;margin:auto;padding:20px 16px 80px}
-h1{font-size:26px;margin:0}h2{font-size:17px;margin:0}
-input,textarea,button{font:inherit;color:inherit;border-radius:10px;border:1px solid var(--line);padding:10px 14px}
-input,textarea{width:100%;background:var(--bg);margin:6px 0}
-button{background:var(--card);cursor:pointer;font-weight:500}button:hover{border-color:var(--accent)}
-:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
-.primary{background:var(--accent);border-color:var(--accent);color:var(--bg)}
-.danger{color:var(--bad)}
-.bar{display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap;margin-bottom:14px}
-#devs{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px}
-.phone{text-align:left;border-radius:18px;padding:12px;border-width:2px}
-.phone.on{border-color:var(--accent)}
-.phone b,.phone small{display:block}small,.dim{color:var(--dim)}
-.screen{display:grid;grid-template-columns:repeat(var(--cols),1fr);gap:3px;height:74px;margin:10px 0 0;padding:5px;background:var(--bg);border-radius:10px}
-.screen i{border-radius:3px;background:var(--line)}
-.ok{--c:var(--ok)}.warn{--c:var(--warn)}.bad{--c:var(--bad)}
-.screen i.ok,.screen i.warn,.screen i.bad{background:var(--c)}
-section,details{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:16px;margin-top:14px}
-summary{cursor:pointer;font-weight:500}
-.acc{display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:10px 0;border-top:1px solid var(--line)}
-.acc div{flex:1;min-width:140px}
-.badge{color:var(--c,var(--dim));border:1px solid;border-radius:99px;padding:2px 10px;font-size:13px}
-pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:240px;overflow:auto;font-size:12px;color:var(--dim)}
-#msg{position:fixed;left:16px;right:16px;bottom:16px;max-width:600px;margin:auto;padding:12px 16px;border-radius:12px;background:var(--text);color:var(--bg)}
-#msg:empty{display:none}
-</style>
-<div class="bar"><h1>Roblox Hub V2</h1><div><button class="primary" onclick="all('start')">Mulai semua</button> <button onclick="all('stop')">Stop semua</button></div></div>
-<div id="devs"></div>
-<p class="dim">Untuk menambah HP: jalankan skrip di HP itu, pilih "Masukkan link", lalu tempel link panel ini.</p>
-<section><div class="bar"><div><h2 id="title"></h2><span class="dim" id="info"></span></div>
-<div><button class="primary" onclick="send('start')">Mulai</button> <button onclick="send('stop')">Stop</button> <button class="danger" id="del" hidden onclick="hapusHp()">Hapus HP</button></div></div>
-<div id="list"></div></section>
-<details><summary>Tambah akun</summary><textarea id="cookies" rows="5" placeholder="username1:password1:cookie1&#10;username2:password2:cookie2" style="-webkit-text-security:disc"></textarea>
-<button class="primary" onclick="send('accounts',{text:$('cookies').value})">Tambah akun</button></details>
-<details><summary>Server dan notif Discord</summary>
-<input id="value" placeholder="Place ID, link game, atau link private server"><button onclick="send('server',{value:$('value').value})">Simpan server</button>
-<input id="hook" type="password" placeholder="Link webhook (kosongkan untuk mematikan)"><button onclick="send('webhook',{value:$('hook').value})">Simpan notif</button></details>
-<details><summary>Log aktivitas</summary><pre id="log"></pre></details>
-<div id="msg" role="status" onclick="this.textContent=''" ></div>
-<script>
-const key = new URLSearchParams(location.search).get("key");
-const $ = id => document.getElementById(id);
-let devices = [{id:"", name:"HP ini"}], selected = "";
-const path = (id, name) => "/api/" + (id ? "d/" + id + "/" : "") + name;
-async function call(url, body) {
-  const r = await fetch(url, body ? {method:"POST", headers:{"x-key":key}, body:JSON.stringify(body)} : {headers:{"x-key":key}});
-  const d = await r.json();
-  if (!r.ok) throw new Error(d.message);
-  return d;
-}
-async function send(name, body, id = selected) {
-  $("msg").textContent = "Memproses...";
-  try {
-    $("msg").textContent = (await call(path(id, name), body || {})).message;
-    if (name === "accounts") $("cookies").value = "";
-  } catch (e) { $("msg").textContent = e.message; }
-  refresh();
-}
-async function all(name) {
-  $("msg").textContent = "Memproses...";
-  const hasil = await Promise.all(devices.map(async v => {
-    try { return v.name + ": " + (await call(path(v.id, name), {})).message; }
-    catch (e) { return v.name + ": " + e.message; }
-  }));
-  $("msg").textContent = hasil.join(" | ");
-  refresh();
-}
-const el = (tag, cls, text) => {
-  const e = document.createElement(tag);
-  e.className = cls;
-  if (text !== undefined) e.textContent = text;
-  return e;
-};
-const warna = st => st === "In game" ? "ok" : st === "Perlu dicek" ? "bad" : st === "Berhenti" || st === "Menunggu" ? "" : "warn";
-function hapusHp() {
-  const v = devices.find(v => v.id === selected);
-  if (v && v.id && confirm("Hapus " + v.name + " dari daftar?")) send("device-remove", {id: v.id}, "");
-}
-function pick(id) {
-  selected = id;
-  for (const f of ["cookies", "value", "hook"]) $(f).value = "";
-  $("list").replaceChildren();
-  $("log").textContent = $("info").textContent = "";
-  refresh();
-}
-let loading = false, again = false;
-async function refresh() {
-  if (loading) { again = true; return; }
-  loading = true;
-  try {
-    devices = [{id:"", name:"HP ini"}, ...await call("/api/devices")];
-    if (!devices.some(v => v.id === selected)) selected = "";
-    const states = await Promise.all(devices.map(v => call(path(v.id, "state")).catch(() => null)));
-    $("devs").replaceChildren(...devices.map((v, i) => {
-      const s = states[i], tile = el("button", "phone" + (v.id === selected ? " on" : ""));
-      tile.onclick = () => pick(v.id);
-      tile.setAttribute("aria-pressed", v.id === selected);
-      // layar mini: susunan kotaknya sama dengan grid jendela Roblox
-      const screen = el("span", "screen"), accs = s ? s.accounts : [];
-      screen.style.setProperty("--cols", Math.ceil(Math.sqrt(accs.length || 1)));
-      screen.append(...accs.map(a => el("i", warna(a.status))));
-      const ringkas = !s ? "Offline" : (s.running ? "Berjalan, " : "Berhenti, ") + accs.filter(a => a.status === "In game").length + "/" + accs.length + " in game";
-      tile.append(el("b", "", v.name), el("small", s ? "" : "danger", ringkas), screen);
-      return tile;
-    }));
-    const i = devices.findIndex(v => v.id === selected), d = states[i];
-    $("title").textContent = devices[i].name;
-    $("del").hidden = !selected;
-    if (!d) { $("list").replaceChildren(); $("log").textContent = ""; throw 0; }
-    $("info").textContent = (d.running ? "Berjalan" : "Berhenti") + " | Server: " + d.server;
-    $("list").replaceChildren(...d.accounts.map(a => {
-      const row = el("div", "acc"), info = el("div", "");
-      info.append(el("b", "", a.name), el("br", ""), el("small", "", "Rejoin " + a.rejoins + (a.checked === null ? ", belum dicek" : ", dicek " + a.checked + " dtk lalu")));
-      const del = el("button", "danger", "Hapus");
-      del.onclick = () => { if (confirm("Hapus " + a.name + " di " + devices[i].name + "?")) send("remove", {userId: a.id}); };
-      row.append(info, el("span", "badge " + warna(a.status), a.status), del);
-      return row;
-    }));
-    if (!d.accounts.length) $("list").append(el("p", "dim", "Belum ada akun. Buka Tambah akun untuk mengisinya."));
-    $("log").textContent = d.logs.join("\\n");
-  } catch { $("info").textContent = "Tidak tersambung."; }
-  loading = false;
-  if (again) { again = false; refresh(); }
-}
-refresh(); setInterval(refresh, 5000);
-</script>`;
-
-// ---------- SERVER ----------
-const cfg = load();
-cfg.webKey ||= require("crypto").randomBytes(12).toString("hex");
-save(cfg);
-const key = cfg.webKey;
-
-function utama() {
-require("http").createServer(async (req, res) => {
-    const url = new URL(req.url, "http://x");
-    const reply = (code, data) => {
-        res.writeHead(code, { "Content-Type": "application/json", "Cache-Control": "no-store" });
-        res.end(JSON.stringify(data));
-    };
-    if (req.method === "GET" && url.pathname === "/") {
-        if (url.searchParams.get("key") !== key) return reply(403, { message: "Kunci salah" });
-        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Referrer-Policy": "no-referrer" });
-        return res.end(PAGE);
-    }
-    if (req.headers["x-key"] !== key) return reply(403, { message: "Kunci salah" });
-    try {
-        if (url.pathname === "/api/devices") {
-            return reply(200, [...agents].map(([id, a]) => ({ id, name: a.name })));
-        }
-        // /api/d/<id>/<perintah> untuk HP tambahan
-        const [, id, cmd] = url.pathname.match(/^\/api\/d\/(\w+)\/(state|start|stop|accounts|server|remove|webhook)$/) || [];
-        const dev = id && agents.get(id);
-        if (id && !dev) throw new Error("HP tidak ditemukan.");
-        if (cmd === "state") {
-            if (!online(dev)) throw new Error("Offline");
-            return reply(200, dev.state);
-        }
-        if (url.pathname === "/api/state") return reply(200, state());
-        let raw = "";
-        for await (const chunk of req) {
-            raw += chunk;
-            if (raw.length > 100000) throw new Error("Data terlalu besar.");
-        }
-        const body = JSON.parse(raw || "{}");
-        if (url.pathname === "/api/agent") return reply(200, lapor(body));
-        if (dev) return reply(200, await perintah(dev, cmd, body));
-        reply(200, { message: await action(url.pathname.slice(5), body) });
-    } catch (e) {
-        reply(400, { message: e.message });
-    }
-}).on("error", e => { print("[!] Panel gagal: " + e.message); process.exit(1); })
-  .listen(PORT, "127.0.0.1", () => {
-      print(`Panel: http://localhost:${PORT}/?key=${key}`);
-      tunnel(key);
-  });
-}
-
-// ---------- PILIH MODE ----------
-async function mulai() {
-    const rl = require("readline").createInterface({ input: process.stdin });
-    const lines = rl[Symbol.asyncIterator]();
-    const tanya = async q => {
-        process.stdout.write(q);
-        const { value, done } = await lines.next();
-        if (done) process.exit(0);
-        return value.trim();
-    };
-    console.log("1. Buat link (HP utama)\n2. Masukkan link (HP tambahan)");
-    let pilih;
-    do pilih = await tanya("Pilih 1/2: "); while (pilih !== "1" && pilih !== "2");
-    if (pilih === "1") { rl.close(); return utama(); }
-
-    const data = load();
-    const name = await tanya(`Nama HP ini${data.name ? ` [Enter = ${data.name}]` : ""}: `) || data.name || "HP tambahan";
-    let url, k;
-    while (!k) {
-        const teks = await tanya(`Tempel link HP utama${data.hub ? " [Enter = link terakhir]" : ""}: `) || data.hub || "";
-        try {
-            url = new URL(teks);
-            const aman = url.protocol === "https:" && url.hostname.endsWith(".trycloudflare.com");
-            if (aman || url.hostname === "127.0.0.1") k = url.searchParams.get("key");
-        } catch {}
-        if (!/^\w+$/.test(k || "")) { k = null; console.log("Link tidak valid. Salin lengkap sampai ?key=..."); }
-    }
-    rl.close();
-    const agentId = data.agentId || require("crypto").randomBytes(4).toString("hex");
-    save({ ...load(), name, agentId, hub: url.href });
-    await gabung(url.origin, k, agentId, name);
-}
-mulai();
-process.on("SIGINT", () => {
-    if (touchShell && !touchShell.killed) touchShell.stdin.end();
-    process.exit(0);
-});
+console.log("[+] Rejoin fix berhasil diterapkan.");
+console.log("[+] Backup asli:", backup);
+console.log("[+] File diperbarui:", file);
+console.log("[i] Uji dengan satu akun terlebih dahulu sebelum menjalankan banyak akun.");
