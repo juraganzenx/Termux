@@ -12,8 +12,8 @@ const CONFIG = path.join(BASE, "config.json");
 const PACKAGES = [..."uvwxyzsrqp"].map(c => "com.roblox.clien" + c);
 
 const CHECK_INTERVAL = 10000;  // jeda cek status
-const REJOIN_AFTER = 50000;    // rejoin jika keluar game selama ini
-const JOIN_TIMEOUT = 50000;   // batas tunggu masuk game
+const REJOIN_AFTER = 50000;    // rejoin jika keluar game selama 90 detik
+const JOIN_TIMEOUT = 50000;   // batas tunggu awal masuk game
 const BATAS_TAHAN_MS = 20000;  // pengaman: lepas tahanan setelah 30 detik
 const TARGET_WORDS = ["press", "and"]; // kata kunci check untuk ditahan
 
@@ -252,12 +252,16 @@ async function launch(acc, link, id) {
     setStatus(acc, "Membuka");
     acc.check = false;
     try {
+        // Tutup hanya package Roblox milik akun ini, bukan semua client.
         su(`am force-stop ${acc.package}`);
         await sleep(3000);
         arrange(acc);
         su(`am start -a android.intent.action.VIEW -d '${link}' -p ${acc.package}`);
     } catch (e) {
         console.log(`[${acc.username}] Gagal launch.`);
+        acc.needsCheck = true;
+        acc.offlineSince = Date.now();
+        setStatus(acc, "Perlu dicek");
         return;
     }
 
@@ -272,6 +276,7 @@ async function launch(acc, link, id) {
     }
     if (id !== run) return;
     acc.needsCheck = true;
+    acc.offlineSince = Date.now();
     setStatus(acc, "Perlu dicek");
     if (!acc.check) notify(`⚠️ ${acc.username} belum masuk game, mungkin ada check. Cek Redfinger.`);
     console.log(`\x07[${acc.username}] ⚠️ Perlu dicek manual, jendela dibiarkan terbuka.`);
@@ -464,6 +469,10 @@ async function start() {
         if (id !== run) return;
         await launch(acc, cfg.server.link, id);
     }
+    // Akun yang gagal pada percobaan awal langsung masuk antrean rejoin.
+    for (const acc of list) {
+        if (acc.needsCheck) acc.offlineSince = Date.now() - REJOIN_AFTER;
+    }
     if (id !== run) return;
     console.log("Monitoring berjalan, cek tiap 10 detik.");
     while (id === run) {
@@ -488,15 +497,16 @@ async function start() {
                 acc.needsCheck = false;
                 continue;
             }
-            // Gagal masuk sebelumnya tetap dicoba lagi, tapi jedanya 5 menit
-            const jeda = acc.needsCheck ? 5 * 60000 : REJOIN_AFTER;
+            // Termasuk gagal masuk saat pertama dibuka: coba rejoin setelah 90 detik.
+            const jeda = REJOIN_AFTER;
             if (!acc.needsCheck) setStatus(acc, "Di luar game");
             acc.offlineSince ||= Date.now();
             if (Date.now() - acc.offlineSince >= jeda) {
                 console.log(`[${acc.username}] Rejoin...`);
                 acc.rejoins = (acc.rejoins || 0) + 1;
                 await launch(acc, cfg.server.link, id);
-                acc.offlineSince = null;
+                // Jika percobaan ini gagal, beri jeda 90 detik sebelum percobaan berikutnya.
+                if (acc.needsCheck) acc.offlineSince = Date.now();
             }
         }
     }
@@ -677,7 +687,7 @@ async function gabung(url, key, id, name) {
             if (tersambung !== true) console.log("[+] Tersambung ke HP utama.");
             tersambung = true;
             for (const { n, cmd, body } of commands) {
-                if (!/^(start|stop|accounts|server|remove|webhook)$/.test(cmd)) continue;
+                if (!/^(start|stop|accounts|server|remove|webhook|rejoin)$/.test(cmd)) continue;
                 action(cmd, body).then(
                     message => results.push({ n, ok: true, message }),
                     e => results.push({ n, ok: false, message: e.message }));
@@ -696,6 +706,21 @@ async function action(name, body) {
     if (name === "stop") { stop(); return "Dihentikan."; }
     if (name === "webhook") return setWebhook(body.value);
     if (name === "device-remove") { agents.delete(body.id); return "HP dihapus dari daftar."; }
+    if (name === "rejoin") {
+        if (!running) throw new Error("Mulai dulu sebelum melakukan rejoin manual.");
+        const acc = active.find(a => a.userId === body.userId);
+        if (!acc) throw new Error("Akun tidak sedang aktif.");
+        if (acc.rejoining) throw new Error("Akun sedang dalam proses rejoin.");
+        const cfg = load();
+        if (!cfg.server?.link) throw new Error("Server belum diatur.");
+        acc.rejoining = true;
+        acc.needsCheck = false;
+        acc.offlineSince = null;
+        launch(acc, cfg.server.link, run)
+            .catch(e => console.log(`[${acc.username}] Rejoin manual gagal: ${e.message}`))
+            .finally(() => { acc.rejoining = false; });
+        return `Rejoin manual dimulai untuk ${acc.username}. Hanya client akun ini yang ditutup dan dibuka kembali.`;
+    }
     if (running) throw new Error("Stop dulu sebelum mengubah atau memulai.");
     if (busy) throw new Error("Masih memproses, tunggu sebentar.");
     busy = true;
@@ -845,9 +870,11 @@ async function refresh() {
     $("list").replaceChildren(...d.accounts.map(a => {
       const row = el("div", "acc"), info = el("div", "");
       info.append(el("b", "", a.name), el("br", ""), el("small", "", "Rejoin " + a.rejoins + (a.checked === null ? ", belum dicek" : ", dicek " + a.checked + " dtk lalu")));
+      const rejoin = el("button", "", "Rejoin");
+      rejoin.onclick = () => send("rejoin", {userId: a.id});
       const del = el("button", "danger", "Hapus");
       del.onclick = () => { if (confirm("Hapus " + a.name + " di " + devices[i].name + "?")) send("remove", {userId: a.id}); };
-      row.append(info, el("span", "badge " + warna(a.status), a.status), del);
+      row.append(info, el("span", "badge " + warna(a.status), a.status), rejoin, del);
       return row;
     }));
     if (!d.accounts.length) $("list").append(el("p", "dim", "Belum ada akun. Buka Tambah akun untuk mengisinya."));
@@ -883,7 +910,7 @@ require("http").createServer(async (req, res) => {
             return reply(200, [...agents].map(([id, a]) => ({ id, name: a.name })));
         }
         // /api/d/<id>/<perintah> untuk HP tambahan
-        const [, id, cmd] = url.pathname.match(/^\/api\/d\/(\w+)\/(state|start|stop|accounts|server|remove|webhook)$/) || [];
+        const [, id, cmd] = url.pathname.match(/^\/api\/d\/(\w+)\/(state|start|stop|accounts|server|remove|webhook|rejoin)$/) || [];
         const dev = id && agents.get(id);
         if (id && !dev) throw new Error("HP tidak ditemukan.");
         if (cmd === "state") {
