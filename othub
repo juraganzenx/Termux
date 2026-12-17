@@ -12,7 +12,7 @@ const CONFIG = path.join(BASE, "config.json");
 const PACKAGES = [..."uvwxyzsrqp"].map(c => "com.roblox.clien" + c);
 
 const CHECK_INTERVAL = 10000;  // jeda cek status
-const REJOIN_AFTER = 90000;    // rejoin jika di luar game selama 90 detik
+const REJOIN_AFTER = 50000;    // rejoin jika di luar game selama 50 detik
 const JOIN_TIMEOUT = 50000;   // batas tunggu masuk game
 const BATAS_TAHAN_MS = 20000;  // pengaman: lepas tahanan setelah 30 detik
 const TARGET_WORDS = ["press", "katakeduanyaapa"]; // kata kunci captcha untuk ditahan
@@ -353,9 +353,9 @@ async function launch(acc, link, id) {
         setStatus(acc, "Di luar game");
         const autoRejoin = fitur("rejoin");
         console.log(`[${acc.username}] Belum masuk game. ` +
-            (autoRejoin ? "Rejoin otomatis dalam 90 detik." : "Rejoin otomatis nonaktif."));
+            (autoRejoin ? "Rejoin otomatis dalam 50 detik." : "Rejoin otomatis nonaktif."));
         notify(`⚠️ ${acc.username} belum masuk game. ` +
-            (autoRejoin ? "Rejoin otomatis dalam 90 detik." : "Rejoin otomatis nonaktif."));
+            (autoRejoin ? "Rejoin otomatis dalam 50 detik." : "Rejoin otomatis nonaktif."));
         return false;
     } catch (e) {
         if (id === run) {
@@ -664,7 +664,7 @@ async function start() {
                 continue;
             }
             if (acc.wasInGame !== status) {
-                console.log(`[${acc.username}] ${status ? "Di dalam game" : "Keluar dari game, rejoin jika 90 detik belum kembali"}`);
+                console.log(`[${acc.username}] ${status ? "Di dalam game" : "Keluar dari game, rejoin jika 50 detik belum kembali"}`);
                 acc.wasInGame = status;
             }
             if (status) {
@@ -680,7 +680,7 @@ async function start() {
                 // Set ulang timestamp sebelum await agar loop berikutnya tidak menumpuk.
                 acc.offlineSince = null;
                 acc.rejoins = (acc.rejoins || 0) + 1;
-                console.log(`[${acc.username}] ⏳ 90 detik di luar game. Rejoin akun ini...`);
+                console.log(`[${acc.username}] ⏳ 50 detik di luar game. Rejoin akun ini...`);
                 await launch(acc, cfg.server.link, id);
             }
         }
@@ -891,7 +891,7 @@ async function rejoinManual(userId) {
     const ok = await launch(acc, cfg.server.link, run);
     return ok
         ? `${acc.username} berhasil masuk game.`
-        : `${acc.username} belum berhasil masuk. Jika bukan captcha, rejoin otomatis dijadwalkan 90 detik lagi.`;
+        : `${acc.username} belum berhasil masuk. Jika bukan captcha, rejoin otomatis dijadwalkan 50 detik lagi.`;
 }
 
 function setFitur({ name, value }) {
@@ -1040,7 +1040,7 @@ const el = (tag, cls, text) => {
 };
 const FITUR_UI = {
   notif: ["Notifikasi", "Kirim pesan ke Discord saat ada masalah"],
-  rejoin: ["Rejoin otomatis", "Buka ulang Roblox jika 90 detik di luar game"],
+  rejoin: ["Rejoin otomatis", "Buka ulang Roblox jika 50 detik di luar game"],
   press: ["Auto press captcha", "Tahan tombol Press and hold otomatis"]
 };
 const warna = st => st === "In game" ? "ok" : st === "Perlu dicek" ? "bad" : st === "Berhenti" || st === "Menunggu" ? "" : "warn";
