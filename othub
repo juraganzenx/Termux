@@ -12,7 +12,7 @@ const CONFIG = path.join(BASE, "config.json");
 const PACKAGES = [..."uvwxyzsrqp"].map(c => "com.roblox.clien" + c);
 
 const CHECK_INTERVAL = 10000;  // jeda cek status
-const REJOIN_AFTER = 50000;    // rejoin jika keluar game selama ini
+const REJOIN_AFTER = 90000;    // rejoin jika di luar game selama 90 detik
 const JOIN_TIMEOUT = 50000;   // batas tunggu masuk game
 const BATAS_TAHAN_MS = 20000;  // pengaman: lepas tahanan setelah 30 detik
 const TARGET_WORDS = ["press", "katakeduanyaapa"]; // kata kunci captcha untuk ditahan
@@ -226,33 +226,72 @@ function parseServerLink(text) {
 }
 
 async function launch(acc, link, id) {
-    console.log(`\n[${acc.username}] Membuka Roblox...`);
-    setStatus(acc, "Membuka");
-    acc.captcha = false;
-    try {
-        su(`am force-stop ${acc.package}`);
-        await sleep(3000);
-        arrange(acc);
-        su(`am start -a android.intent.action.VIEW -d '${link}' -p ${acc.package}`);
-    } catch (e) {
-        console.log(`[${acc.username}] Gagal launch.`);
-        return;
+    // Satu proses launch/rejoin saja untuk setiap akun.
+    if (acc.launching) {
+        console.log(`[${acc.username}] Launch dilewati: proses sebelumnya masih berjalan.`);
+        return false;
     }
 
-    const end = Date.now() + JOIN_TIMEOUT;
-    while (Date.now() < end && id === run) {
-        await sleep(CHECK_INTERVAL);
-        await scan([acc]);
-        if (!acc.captcha && await inGame(acc)) {
-            setStatus(acc, "In game");
-            return console.log(`[${acc.username}] ✅ Masuk game`);
+    acc.launching = true;
+    console.log(`\n[${acc.username}] Membuka Roblox (${acc.package})...`);
+    setStatus(acc, "Membuka");
+    acc.captcha = false;
+
+    try {
+        // Force-stop hanya package milik akun ini, bukan seluruh aplikasi/client.
+        su(`am force-stop ${acc.package}`);
+        await sleep(3000);
+        if (id !== run) return false;
+
+        arrange(acc);
+        su(`am start -a android.intent.action.VIEW -d '${link}' -p ${acc.package}`);
+
+        const end = Date.now() + JOIN_TIMEOUT;
+        while (Date.now() < end && id === run) {
+            await sleep(CHECK_INTERVAL);
+            if (id !== run) return false;
+
+            await scan([acc]);
+            if (!acc.captcha && await inGame(acc)) {
+                setStatus(acc, "In game");
+                acc.wasInGame = true;
+                acc.offlineSince = null;
+                acc.needsCheck = false;
+                console.log(`[${acc.username}] ✅ Masuk game`);
+                return true;
+            }
         }
+
+        if (id !== run) return false;
+
+        // CAPTCHA perlu dicek manual. Kegagalan join biasa dijadwalkan rejoin.
+        if (acc.captcha) {
+            acc.needsCheck = true;
+            acc.offlineSince = null;
+            setStatus(acc, "Perlu dicek");
+            console.log(`[${acc.username}] Ada captcha; rejoin otomatis ditahan sampai dicek.`);
+            return false;
+        }
+
+        acc.needsCheck = false;
+        acc.wasInGame = false;
+        acc.offlineSince = Date.now();
+        setStatus(acc, "Di luar game");
+        console.log(`[${acc.username}] Belum masuk game. Rejoin otomatis dalam 90 detik.`);
+        notify(`⚠️ ${acc.username} belum masuk game. Rejoin otomatis dalam 90 detik.`);
+        return false;
+    } catch (e) {
+        if (id === run) {
+            acc.needsCheck = false;
+            acc.wasInGame = false;
+            acc.offlineSince = Date.now();
+            setStatus(acc, "Di luar game");
+        }
+        console.log(`[${acc.username}] Gagal launch: ${e.message}`);
+        return false;
+    } finally {
+        acc.launching = false;
     }
-    if (id !== run) return;
-    acc.needsCheck = true;
-    setStatus(acc, "Perlu dicek");
-    if (!acc.captcha) notify(`⚠️ ${acc.username} belum masuk game, mungkin ada captcha. Cek Redfinger.`);
-    console.log(`\x07[${acc.username}] ⚠️ Perlu dicek manual, jendela dibiarkan terbuka.`);
 }
 
 // ---------- LOG ----------
@@ -542,13 +581,15 @@ async function start() {
                 acc.needsCheck = false;
                 continue;
             }
-            if (acc.needsCheck) continue;
+            if (acc.needsCheck || acc.launching) continue;
             setStatus(acc, "Di luar game");
             acc.offlineSince ||= Date.now();
             if (Date.now() - acc.offlineSince >= REJOIN_AFTER) {
-                acc.rejoins = (acc.rejoins || 0) + 1;
-                await launch(acc, cfg.server.link, id);
+                // Set ulang timestamp sebelum await agar loop berikutnya tidak menumpuk.
                 acc.offlineSince = null;
+                acc.rejoins = (acc.rejoins || 0) + 1;
+                console.log(`[${acc.username}] ⏳ 90 detik di luar game. Rejoin akun ini...`);
+                await launch(acc, cfg.server.link, id);
             }
         }
     }
@@ -729,7 +770,7 @@ async function gabung(url, key, id, name) {
             if (tersambung !== true) console.log("[+] Tersambung ke HP utama.");
             tersambung = true;
             for (const { n, cmd, body } of commands) {
-                if (!/^(start|stop|accounts|server|remove|webhook)$/.test(cmd)) continue;
+                if (!/^(start|stop|accounts|server|remove|webhook|rejoin)$/.test(cmd)) continue;
                 action(cmd, body).then(
                     message => results.push({ n, ok: true, message }),
                     e => results.push({ n, ok: false, message: e.message }));
@@ -743,11 +784,30 @@ async function gabung(url, key, id, name) {
     }
 }
 
+async function rejoinManual(userId) {
+    if (!running) throw new Error("Mulai monitoring dulu sebelum Rejoin manual.");
+    const acc = active.find(a => a.userId === String(userId));
+    if (!acc) throw new Error("Akun tidak ditemukan atau belum aktif.");
+    const cfg = load();
+    if (!cfg.server?.link) throw new Error("Server belum diatur.");
+
+    if (acc.launching) throw new Error(`${acc.username} sedang dalam proses launch/rejoin.`);
+    acc.needsCheck = false;
+    acc.captcha = false;
+    acc.offlineSince = null;
+    acc.rejoins = (acc.rejoins || 0) + 1;
+    const ok = await launch(acc, cfg.server.link, run);
+    return ok
+        ? `${acc.username} berhasil masuk game.`
+        : `${acc.username} belum berhasil masuk. Jika bukan captcha, rejoin otomatis dijadwalkan 90 detik lagi.`;
+}
+
 let busy = false;
 async function action(name, body) {
     if (name === "stop") { stop(); return "Dihentikan."; }
     if (name === "webhook") return setWebhook(body.value);
     if (name === "device-remove") { agents.delete(body.id); return "HP dihapus dari daftar."; }
+    if (name === "rejoin") return await rejoinManual(body.userId);
     if (running) throw new Error("Stop dulu sebelum mengubah atau memulai.");
     if (busy) throw new Error("Masih memproses, tunggu sebentar.");
     busy = true;
@@ -897,9 +957,12 @@ async function refresh() {
     $("list").replaceChildren(...d.accounts.map(a => {
       const row = el("div", "acc"), info = el("div", "");
       info.append(el("b", "", a.name), el("br", ""), el("small", "", "Rejoin " + a.rejoins + (a.checked === null ? ", belum dicek" : ", dicek " + a.checked + " dtk lalu")));
+      const rejoin = el("button", "", "Rejoin");
+      rejoin.disabled = !d.running;
+      rejoin.onclick = () => send("rejoin", {userId: a.id});
       const del = el("button", "danger", "Hapus");
       del.onclick = () => { if (confirm("Hapus " + a.name + " di " + devices[i].name + "?")) send("remove", {userId: a.id}); };
-      row.append(info, el("span", "badge " + warna(a.status), a.status), del);
+      row.append(info, el("span", "badge " + warna(a.status), a.status), rejoin, del);
       return row;
     }));
     if (!d.accounts.length) $("list").append(el("p", "dim", "Belum ada akun. Buka Tambah akun untuk mengisinya."));
@@ -935,7 +998,7 @@ require("http").createServer(async (req, res) => {
             return reply(200, [...agents].map(([id, a]) => ({ id, name: a.name })));
         }
         // /api/d/<id>/<perintah> untuk HP tambahan
-        const [, id, cmd] = url.pathname.match(/^\/api\/d\/(\w+)\/(state|start|stop|accounts|server|remove|webhook)$/) || [];
+        const [, id, cmd] = url.pathname.match(/^\/api\/d\/(\w+)\/(state|start|stop|accounts|server|remove|webhook|rejoin)$/) || [];
         const dev = id && agents.get(id);
         if (id && !dev) throw new Error("HP tidak ditemukan.");
         if (cmd === "state") {
