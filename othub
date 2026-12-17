@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// ROBLOX HUB V2 1806 + NOTIF CAPTCHA - panel web (diatur dari PC) (Termux + root, Node 18+)
+// ROBLOX HUB V2 1806 + NOTIF CAPTCHA + AUTO POTRAIT - panel web (diatur dari PC) (Termux + root, Node 18+)
 
 const fs = require("fs");
 const path = require("path");
@@ -126,12 +126,40 @@ COMMIT;
     }
 }
 
+// ---------- AUTO POTRAIT ----------
+const coba = cmd => { try { return su(cmd); } catch { return ""; } };
+
+// Kunci layar ke potrait, termasuk saat aplikasi minta landscape
+function potret() {
+    const m = coba("wm size").match(/(\d+)x(\d+)/);
+    const rot = m && Number(m[1]) > Number(m[2]) ? 1 : 0; // 1 = layar asli landscape
+    coba("settings put system accelerometer_rotation 0");
+    coba(`settings put system user_rotation ${rot}`);
+    coba("wm set-fix-to-user-rotation enabled");     // Android 10-11
+    coba("wm fixed-to-user-rotation enabled");       // Android 12+
+    coba("wm set-ignore-orientation-request true");  // Android 12+
+}
+
+// Kembalikan rotasi ke normal
+function pulihkan() {
+    coba("wm set-ignore-orientation-request false");
+    coba("wm fixed-to-user-rotation default");
+    coba("wm set-fix-to-user-rotation disabled");
+    coba("settings put system accelerometer_rotation 1");
+}
+
 // ---------- GRID ----------
 function screenSize() {
     // cur= mengikuti rotasi layar saat ini
     const m = su("dumpsys window displays").match(/cur=(\d+)x(\d+)/)
         || su("wm size").match(/(\d+)x(\d+)/);
     return [Number(m[1]), Number(m[2])];
+}
+
+// Baris lebih banyak daripada kolom, cocok untuk potrait
+function grid(total) {
+    const rows = Math.ceil(Math.sqrt(total));
+    return [Math.ceil(total / rows), rows];
 }
 
 // Posisi jendela disimpan clone (App Cloner) di preferences.
@@ -141,8 +169,7 @@ function arrange(acc) {
     let work;
     try {
         const [w, h] = screenSize();
-        const cols = Math.ceil(Math.sqrt(acc.total));
-        const rows = Math.ceil(acc.total / cols);
+        const [cols, rows] = grid(acc.total);
         const cw = Math.floor(w / cols);
         const ch = Math.floor(h / rows);
         const x = (acc.slot % cols) * cw;
@@ -248,9 +275,11 @@ async function launch(acc, link, id) {
     try {
         su(`am force-stop ${acc.package}`);
         await sleep(3000);
+        potret();
         arrange(acc);
         su(`am start -a android.intent.action.VIEW -d '${link}' -p ${acc.package}`);
         await sleep(5000);
+        potret();
         for (const a of hidup) if (!jalan(a.package)) console.log("[!] " + a.username + " ikut tertutup saat membuka " + acc.username);
     } catch (e) {
         console.log(`[${acc.username}] Gagal launch.`);
@@ -333,9 +362,9 @@ async function scan(accounts) {
         const [w, h] = screenSize();
 
         for (const acc of accounts) {
-            const cols = Math.ceil(Math.sqrt(acc.total));
+            const [cols, rows] = grid(acc.total);
             const cw = Math.floor(w / cols);
-            const ch = Math.floor(h / Math.ceil(acc.total / cols));
+            const ch = Math.floor(h / rows);
             const offsetX = (acc.slot % cols) * cw;
             const offsetY = Math.floor(acc.slot / cols) * ch;
             const crop = path.join(work, `crop_${acc.slot}.png`);
@@ -386,6 +415,7 @@ async function start() {
     const id = ++run;
     running = true;
     active = [];
+    potret();
 
     const list = [];
     for (const acc of cfg.accounts) {
@@ -409,6 +439,8 @@ async function start() {
     console.log("Monitoring berjalan, cek tiap 10 detik.");
     while (id === run) {
         for (let i = 0; i < 10 && id === run && !list.some(a => a.manual); i++) await sleep(1000);
+        if (id !== run) return;
+        potret(); // jaga tetap potrait
         await rejoinManual(list, cfg.server.link, id);
         await scan(list);
         for (const acc of list) {
@@ -417,9 +449,9 @@ async function start() {
             const status = await inGame(acc);
             if (status === null) continue;
             acc.checked = Date.now();
-            
+
             if (acc.wasInGame !== status) {
-                console.log(`[${acc.username}] ${status ? "Di dalam game" : "Keluar dari game, rejoin jika 90 detik belum kembali"}`);
+                console.log(`[${acc.username}] ${status ? "Di dalam game" : "Keluar dari game, rejoin jika 30 detik belum kembali"}`);
                 acc.wasInGame = status;
             }
             if (status && !acc.captcha) {
@@ -428,7 +460,7 @@ async function start() {
                 acc.needsCheck = false;
                 continue;
             }
-            // Gagal masuk sebelumnya tetap dicoba lagi, tapi jedanya 5 menit
+            // Selama di luar game, coba lagi setelah jeda REJOIN_AFTER
             setStatus(acc, acc.captcha || acc.needsCheck ? "Perlu dicek" : "Di luar game");
             acc.offlineSince ||= Date.now();
             if (Date.now() - acc.offlineSince >= REJOIN_AFTER) {
@@ -444,6 +476,7 @@ async function start() {
 function stop() {
     run++;
     running = false;
+    pulihkan();
     console.log("Dihentikan.");
 }
 
@@ -632,8 +665,8 @@ async function action(name, body) {
     if (name === "webhook") return setWebhook(body.value);
     if (name === "device-remove") { agents.delete(body.id); return "HP dihapus dari daftar."; }
     if (name === "toggle") {
-        if (!body.name === "notif") throw new Error("Toggle tidak dikenal.");
-        save({ ...load(), [body.name]: !!body.value });
+        if (body.name !== "notif") throw new Error("Toggle tidak dikenal.");
+        save({ ...load(), notif: !!body.value });
         return "Notif " + (body.value ? "ON" : "OFF");
     }
     if (name === "rejoin") {
@@ -692,7 +725,7 @@ button{background:var(--card);cursor:pointer;font-weight:500}button:hover{border
 .phone{text-align:left;border-radius:18px;padding:12px;border-width:2px}
 .phone.on{border-color:var(--accent)}
 .phone b,.phone small{display:block}small,.dim{color:var(--dim)}
-.screen{display:grid;grid-template-columns:repeat(var(--cols),1fr);gap:3px;height:74px;margin:10px 0 0;padding:5px;background:var(--bg);border-radius:10px}
+.screen{display:grid;grid-template-columns:repeat(var(--cols),1fr);gap:3px;height:120px;width:74px;margin:10px 0 0;padding:5px;background:var(--bg);border-radius:10px}
 .screen i{border-radius:3px;background:var(--line)}
 .ok{--c:var(--ok)}.warn{--c:var(--warn)}.bad{--c:var(--bad)}
 .screen i.ok,.screen i.warn,.screen i.bad{background:var(--c)}
@@ -781,7 +814,8 @@ async function refresh() {
       tile.setAttribute("aria-pressed", v.id === selected);
       // layar mini: susunan kotaknya sama dengan grid jendela Roblox
       const screen = el("span", "screen"), accs = s ? s.accounts : [];
-      screen.style.setProperty("--cols", Math.ceil(Math.sqrt(accs.length || 1)));
+      const n = accs.length || 1;
+      screen.style.setProperty("--cols", Math.ceil(n / Math.ceil(Math.sqrt(n))));
       screen.append(...accs.map(a => el("i", warna(a.status))));
       const ringkas = !s ? "Offline" : (s.running ? "Berjalan, " : "Berhenti, ") + accs.filter(a => a.status === "In game").length + "/" + accs.length + " in game";
       tile.append(el("b", "", v.name), el("small", s ? "" : "danger", ringkas), screen);
@@ -900,5 +934,6 @@ async function mulai() {
 }
 mulai();
 process.on("SIGINT", () => {
+    if (running) pulihkan();
     process.exit(0);
 });
