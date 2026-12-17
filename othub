@@ -12,7 +12,7 @@ const CONFIG = path.join(BASE, "config.json");
 const PACKAGES = [..."uvwxyzsrqp"].map(c => "com.roblox.clien" + c);
 
 const CHECK_INTERVAL = 10000;  // jeda cek status
-const REJOIN_AFTER = 90000;    // rejoin jika di luar game selama 90 detik
+const REJOIN_AFTER = 50000;    // rejoin jika di luar game selama 50 detik
 const JOIN_TIMEOUT = 50000;   // batas tunggu masuk game
 const BATAS_TAHAN_MS = 20000;  // pengaman: lepas tahanan setelah 30 detik
 const TARGET_WORDS = ["press", "katakeduanyaapa"]; // kata kunci captcha untuk ditahan
@@ -330,9 +330,9 @@ async function launch(acc, link, id) {
         setStatus(acc, "Di luar game");
         const autoRejoin = fitur("rejoin");
         console.log(`[${acc.username}] Belum masuk game. ` +
-            (autoRejoin ? "Rejoin otomatis dalam 90 detik." : "Rejoin otomatis nonaktif."));
+            (autoRejoin ? "Rejoin otomatis dalam 50 detik." : "Rejoin otomatis nonaktif."));
         notify(`⚠️ ${acc.username} belum masuk game. ` +
-            (autoRejoin ? "Rejoin otomatis dalam 90 detik." : "Rejoin otomatis nonaktif."));
+            (autoRejoin ? "Rejoin otomatis dalam 50 detik." : "Rejoin otomatis nonaktif."));
         return false;
     } catch (e) {
         if (id === run) {
@@ -641,7 +641,7 @@ async function start() {
                 continue;
             }
             if (acc.wasInGame !== status) {
-                console.log(`[${acc.username}] ${status ? "Di dalam game" : "Keluar dari game, rejoin jika 90 detik belum kembali"}`);
+                console.log(`[${acc.username}] ${status ? "Di dalam game" : "Keluar dari game, rejoin jika 50 detik belum kembali"}`);
                 acc.wasInGame = status;
             }
             if (status) {
@@ -657,7 +657,7 @@ async function start() {
                 // Set ulang timestamp sebelum await agar loop berikutnya tidak menumpuk.
                 acc.offlineSince = null;
                 acc.rejoins = (acc.rejoins || 0) + 1;
-                console.log(`[${acc.username}] ⏳ 90 detik di luar game. Rejoin akun ini...`);
+                console.log(`[${acc.username}] ⏳ 50 detik di luar game. Rejoin akun ini...`);
                 await launch(acc, cfg.server.link, id);
             }
         }
@@ -868,7 +868,7 @@ async function rejoinManual(userId) {
     const ok = await launch(acc, cfg.server.link, run);
     return ok
         ? `${acc.username} berhasil masuk game.`
-        : `${acc.username} belum berhasil masuk. Jika bukan captcha, rejoin otomatis dijadwalkan 90 detik lagi.`;
+        : `${acc.username} belum berhasil masuk. Jika bukan captcha, rejoin otomatis dijadwalkan 50 detik lagi.`;
 }
 
 function setFitur({ name, value }) {
@@ -960,7 +960,7 @@ summary{cursor:pointer;font-weight:500}
 .badge{color:var(--c,var(--dim));border:1px solid;border-radius:99px;padding:2px 10px;font-size:13px}
 pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:240px;overflow:auto;font-size:12px;color:var(--dim)}
 .tg{display:flex;gap:10px;align-items:center;justify-content:space-between;padding:10px 0;border-top:1px solid var(--line);cursor:pointer}
-.tg input{-webkit-appearance:none;appearance:none;width:46px;height:26px;margin:0;padding:0;flex:none;border-radius:99px;border:1px solid var(--line);background:var(--bg);position:relative;cursor:pointer;transition:.2s}
+.tg-control{display:flex;align-items:center;gap:10px;min-width:78px;justify-content:flex-end}.tg-status{font-weight:700;letter-spacing:.04em;min-width:28px;text-align:right}.tg input{-webkit-appearance:none;appearance:none;width:46px;height:26px;margin:0;padding:0;flex:none;border-radius:99px;border:1px solid var(--line);background:var(--bg);position:relative;cursor:pointer;transition:.2s}
 .tg input::after{content:"";position:absolute;top:2px;left:2px;width:20px;height:20px;border-radius:50%;background:var(--dim);transition:.2s}
 .tg input:checked{background:var(--accent);border-color:var(--accent)}
 .tg input:checked::after{left:22px;background:var(--bg)}
@@ -1017,7 +1017,7 @@ const el = (tag, cls, text) => {
 };
 const FITUR_UI = {
   notif: ["Notifikasi", "Kirim pesan ke Discord saat ada masalah"],
-  rejoin: ["Rejoin otomatis", "Buka ulang Roblox jika 90 detik di luar game"],
+  rejoin: ["Rejoin otomatis", "Buka ulang Roblox jika 50 detik di luar game"],
   press: ["Auto press captcha", "Tahan tombol Press and hold otomatis"]
 };
 const warna = st => st === "In game" ? "ok" : st === "Perlu dicek" ? "bad" : st === "Berhenti" || st === "Menunggu" ? "" : "warn";
@@ -1078,11 +1078,23 @@ async function refresh() {
     $("fitur").replaceChildren(...Object.entries(FITUR_UI).map(([k, [judul, ket]]) => {
       const row = el("label", "tg"), teks = el("div", "");
       teks.append(el("b", "", judul), el("br", ""), el("small", "", ket));
+      const kontrol = el("div", "tg-control");
+      const status = el("small", "tg-status", "");
       const cb = document.createElement("input");
       cb.type = "checkbox";
       cb.checked = d.features?.[k] !== false;
-      cb.onchange = () => send("fitur", {name: k, value: cb.checked});
-      row.append(teks, cb);
+      const updateStatus = () => {
+        status.textContent = cb.checked ? "ON" : "OFF";
+        status.style.color = cb.checked ? "var(--ok)" : "var(--dim)";
+      };
+      updateStatus();
+      cb.onchange = () => {
+        updateStatus();
+        cb.disabled = true;
+        send("fitur", {name: k, value: cb.checked}).finally(() => { cb.disabled = false; });
+      };
+      kontrol.append(status, cb);
+      row.append(teks, kontrol);
       return row;
     }));
     if (!d.accounts.length) $("list").append(el("p", "dim", "Belum ada akun. Buka Tambah akun untuk mengisinya."));
