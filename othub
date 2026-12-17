@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// ROBLOX HUB V2 1806 + OCR VERIFICATION ALERT - panel web (Termux + root, Node 18+)
+// ROBLOX HUB V2 1806 + AUTO PRESS CHECK - panel web (diatur dari PC) (Termux + root, Node 18+)
 
 const fs = require("fs");
 const path = require("path");
@@ -14,6 +14,8 @@ const PACKAGES = [..."uvwxyzsrqp"].map(c => "com.roblox.clien" + c);
 const CHECK_INTERVAL = 10000;  // jeda cek status
 const REJOIN_AFTER = 50000;    // rejoin jika keluar game selama ini
 const JOIN_TIMEOUT = 50000;   // batas tunggu masuk game
+const BATAS_TAHAN_MS = 20000;  // pengaman: lepas tahanan setelah 30 detik
+const TARGET_WORDS = ["press", "and"]; // kata kunci check untuk ditahan
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const bersih = teks => teks.replace(/[^A-Za-z0-9]/g, "").toLowerCase();
@@ -316,46 +318,40 @@ async function setWebhook(value) {
     return (await notify("✅ Notif Roblox Hub aktif.")) ? "Notif aktif, cek Discord." : "Disimpan, tapi tes gagal.";
 }
 
-// ---------- CEK LAYAR FULL GRID (OCR + NOTIFIKASI MANUAL) ----------
-// OCR hanya mendeteksi prompt verifikasi. Tidak melakukan auto-tap/auto-hold.
+// ---------- CEK LAYAR & AUTO PRESS ----------
+const CHECK = /press|and/i;
 let ocrWarned = false;
-const OCR_CONFIDENCE_MIN = 25;
 
-function bacaOCR(cropFile, offsetX, offsetY) {
-    const modes = [6, 11];
-    let best = { words: [], text: "", psm: null };
+// Mencari titik tengah teks target pada crop jendela akun, mengembalikan {x, y} layar penuh
+function cariTombolDiGrid(cropFile, offsetX, offsetY) {
+    const tsv = execFileSync("tesseract", [cropFile, "stdout", "-l", "eng", "--oem", "1", "--psm", "7", "tsv"], { stdio: "pipe" }).toString();
 
-    for (const psm of modes) {
-        try {
-            const tsv = execFileSync(
-                "tesseract",
-                [cropFile, "stdout", "-l", "eng", "--oem", "1", "--psm", String(psm), "tsv"],
-                { stdio: "pipe", maxBuffer: 20 * 1024 * 1024 }
-            ).toString();
-            const words = [];
-            for (const baris of tsv.split("\n")) {
-                const k = baris.trim().split("\t");
-                if (k.length < 12 || k[0] !== "5") continue;
-                const conf = Number(k[10]);
-                const teks = bersih(k[11] || "");
-                if (!teks || !Number.isFinite(conf) || conf < OCR_CONFIDENCE_MIN) continue;
-                const [left, top, width, height] = k.slice(6, 10).map(Number);
-                if (![left, top, width, height].every(Number.isFinite)) continue;
-                words.push({ teks, confidence: Math.round(conf),
-                    x: offsetX + Math.round((left + width / 2) / 2),
-                    y: offsetY + Math.round((top + height / 2) / 2) });
-            }
-            const text = words.map(w => w.teks).join(" ");
-            if (words.length > best.words.length) best = { words, text, psm };
-            if (/press/.test(text) || /hold/.test(text)) break;
-        } catch (e) {
-            if (psm === modes[modes.length - 1]) throw e;
-        }
+    let fullText = "";
+    const words = [];
+
+    for (const baris of tsv.split("\n")) {
+        const k = baris.trim().split("\t");
+        if (k.length < 12 || k[0] !== "5" || Number(k[10]) < 40) continue;
+        const teks = bersih(k[11]);
+        if (!teks) continue;
+        fullText += teks + " ";
+        const [left, top, width, height] = k.slice(6, 10).map(Number);
+        // Bagi 2 karena gambar crop di-resize 200%
+        words.push({
+            teks,
+            x: offsetX + Math.round((left + width / 2) / 2),
+            y: offsetY + Math.round((top + height / 2) / 2)
+        });
     }
 
-    // Hindari kata "and" saja karena terlalu sering muncul di UI lain.
-    const foundCheck = /press/.test(best.text) || /hold/.test(best.text);
-    return { foundCheck, words: best.words, text: best.text, psm: best.psm };
+    const foundCheck = CHECK.test(fullText);
+        const targetWord = words.find(w => w.teks === "press");
+        
+        return {
+            foundCheck,
+            foundPress: words.some(w => w.teks === "press"),
+            pos: targetWord ? { x: targetWord.x, y: targetWord.y } : null
+        };
 }
 
 async function scan(accounts) {
@@ -368,40 +364,69 @@ async function scan(accounts) {
 
         for (const acc of accounts) {
             const cols = Math.ceil(Math.sqrt(acc.total));
-            const rows = Math.ceil(acc.total / cols);
             const cw = Math.floor(w / cols);
-            const ch = Math.floor(h / rows);
+            const ch = Math.floor(h / Math.ceil(acc.total / cols));
             const offsetX = (acc.slot % cols) * cw;
             const offsetY = Math.floor(acc.slot / cols) * ch;
             const crop = path.join(work, `crop_${acc.slot}.png`);
 
-            execFileSync("magick", [shot, "-crop", `${cw}x${ch}+${offsetX}+${offsetY}`,
-                "+repage", "-resize", "200%", "-colorspace", "Gray", crop], { stdio: "pipe" });
+            execFileSync("magick", [shot, "-crop", `${cw}x${ch}+${offsetX}+${offsetY}`, "+repage", "-resize", "200%", "-colorspace", "Gray", crop], { stdio: "pipe" });
 
-            const result = bacaOCR(crop, offsetX, offsetY);
-            acc.checked = Date.now();
-            acc.ocrText = result.text;
+            const { foundCheck, pos } = cariTombolDiGrid(crop, offsetX, offsetY);
 
-            if (result.foundCheck) {
+            if (foundCheck) {
                 if (!acc.check) {
-                    console.log(`[${acc.username}] ⚠️ Prompt verifikasi terdeteksi (OCR PSM ${result.psm || "?"}): ${result.text}`);
-                    setStatus(acc, "Perlu dicek");
-                    acc.needsCheck = true;
-                    acc.offlineSince = null;
-                    await notify(`⚠️ ${acc.username}: terdeteksi prompt verifikasi Roblox. Silakan periksa dan tangani secara manual.`);
+                    console.log(`[${acc.username}] ⚠️ Terlihat "Press and hold", mencoba menahan otomatis...`);
+                    setStatus(acc, "Menahan Check");
                 }
                 acc.check = true;
+
+                if (pos) {
+                    console.log(`[${acc.username}] Menahan di ${pos.x},${pos.y}`);
+                    try {
+                        sentuh("DOWN", pos);
+                        const mulai = Date.now();
+                        let hilang = 0;
+
+                        while (running && hilang < 3 && Date.now() - mulai < BATAS_TAHAN_MS) {
+                            await sleep(500);
+                            su(`screencap -p '${shot}' && chmod 644 '${shot}'`);
+                            execFileSync("magick", [shot, "-crop", `${cw}x${ch}+${offsetX}+${offsetY}`, "+repage", "-resize", "200%", "-colorspace", "Gray", crop], { stdio: "pipe" });
+                            const cekUlang = cariTombolDiGrid(crop, offsetX, offsetY);
+                            hilang = cekUlang.foundPress ? 0 : hilang + 1;
+                        }
+                    } finally {
+                        sentuh("UP", pos);
+                        console.log(`[${acc.username}] Tahanan dilepas.`);
+                    }
+
+                    // Verifikasi ulang setelah dilepas
+                    await sleep(1500);
+                    su(`screencap -p '${shot}' && chmod 644 '${shot}'`);
+                    execFileSync("magick", [shot, "-crop", `${cw}x${ch}+${offsetX}+${offsetY}`, "+repage", "-resize", "200%", "-colorspace", "Gray", crop], { stdio: "pipe" });
+                    const hasilAkhir = cariTombolDiGrid(crop, offsetX, offsetY);
+
+                    if (!hasilAkhir.foundCheck) {
+                        console.log(`[${acc.username}] ✅ Check berhasil dilewati!`);
+                        acc.check = false;
+                        acc.offlineSince = null;
+                        acc.needsCheck = false;
+                    } else {
+                        setStatus(acc, "Perlu dicek");
+                        await notify(`⚠️ ${acc.username} gagal auto-hold "Press and hold". Cek Redfinger.`);
+                    }
+                } else {
+                    setStatus(acc, "Perlu dicek");
+                    await notify(`⚠️ ${acc.username} kena "Press and hold" (koordinat tidak terbaca). Cek Redfinger.`);
+                }
             } else {
-                if (acc.check) console.log(`[${acc.username}] Prompt verifikasi tidak terdeteksi lagi.`);
+                if (acc.check) acc.offlineSince = null;
                 acc.check = false;
-                // needsCheck akan dibersihkan saat status API menyatakan akun sudah in-game.
             }
         }
     } catch (e) {
-        if (!ocrWarned) {
-            console.log("[WARN] OCR/screenshot gagal. Pastikan root, Tesseract, dan ImageMagick tersedia. " + (e.message || ""));
-            ocrWarned = true;
-        }
+        if (!ocrWarned) console.log("[WARN] Cek layar tidak jalan. Jalankan: pkg install tesseract imagemagick");
+        ocrWarned = true;
     } finally {
         if (work) fs.rmSync(work, { recursive: true, force: true });
     }
