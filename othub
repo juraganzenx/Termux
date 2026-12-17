@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// ROBLOX HUB V2 1806 + AUTO PRESS CAPTCHA - panel web (diatur dari PC) (Termux + root, Node 18+)
+// ROBLOX HUB V2 1806 + AUTO PRESS CHECK - panel web (diatur dari PC) (Termux + root, Node 18+)
 
 const fs = require("fs");
 const path = require("path");
@@ -12,10 +12,10 @@ const CONFIG = path.join(BASE, "config.json");
 const PACKAGES = [..."uvwxyzsrqp"].map(c => "com.roblox.clien" + c);
 
 const CHECK_INTERVAL = 10000;  // jeda cek status
-const REJOIN_AFTER = 90000;    // rejoin jika keluar game selama ini
-const JOIN_TIMEOUT = 150000;   // batas tunggu masuk game
-const BATAS_TAHAN_MS = 30000;  // pengaman: lepas tahanan setelah 30 detik
-const TARGET_WORDS = ["press", "katakeduanyaapa"]; // kata kunci captcha untuk ditahan
+const REJOIN_AFTER = 50000;    // rejoin jika keluar game selama ini
+const JOIN_TIMEOUT = 50000;   // batas tunggu masuk game
+const BATAS_TAHAN_MS = 20000;  // pengaman: lepas tahanan setelah 30 detik
+const TARGET_WORDS = ["press", "and"]; // kata kunci check untuk ditahan
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const bersih = teks => teks.replace(/[^A-Za-z0-9]/g, "").toLowerCase();
@@ -250,7 +250,7 @@ function parseServerLink(text) {
 async function launch(acc, link, id) {
     console.log(`\n[${acc.username}] Membuka Roblox...`);
     setStatus(acc, "Membuka");
-    acc.captcha = false;
+    acc.check = false;
     try {
         su(`am force-stop ${acc.package}`);
         await sleep(3000);
@@ -265,7 +265,7 @@ async function launch(acc, link, id) {
     while (Date.now() < end && id === run) {
         await sleep(CHECK_INTERVAL);
         await scan(active);
-        if (!acc.captcha && await inGame(acc)) {
+        if (!acc.check && await inGame(acc)) {
             setStatus(acc, "In game");
             return console.log(`[${acc.username}] ✅ Masuk game`);
         }
@@ -273,7 +273,7 @@ async function launch(acc, link, id) {
     if (id !== run) return;
     acc.needsCheck = true;
     setStatus(acc, "Perlu dicek");
-    if (!acc.captcha) notify(`⚠️ ${acc.username} belum masuk game, mungkin ada captcha. Cek Redfinger.`);
+    if (!acc.check) notify(`⚠️ ${acc.username} belum masuk game, mungkin ada check. Cek Redfinger.`);
     console.log(`\x07[${acc.username}] ⚠️ Perlu dicek manual, jendela dibiarkan terbuka.`);
 }
 
@@ -318,8 +318,8 @@ async function setWebhook(value) {
     return (await notify("✅ Notif Roblox Hub aktif.")) ? "Notif aktif, cek Discord." : "Disimpan, tapi tes gagal.";
 }
 
-// ---------- CEK LAYAR & AUTO PRESS CAPTCHA ----------
-const CAPTCHA_RE = /press/i;
+// ---------- CEK LAYAR & AUTO PRESS ----------
+const CHECK = /press|and/i;
 let ocrWarned = false;
 
 // Mencari titik tengah teks target pada crop jendela akun, mengembalikan {x, y} layar penuh
@@ -344,11 +344,11 @@ function cariTombolDiGrid(cropFile, offsetX, offsetY) {
         });
     }
 
-    const foundCaptcha = CAPTCHA_RE.test(fullText);
+    const foundCheck = CHECK.test(fullText);
         const targetWord = words.find(w => w.teks === "press");
         
         return {
-            foundCaptcha,
+            foundCheck,
             foundPress: words.some(w => w.teks === "press"),
             pos: targetWord ? { x: targetWord.x, y: targetWord.y } : null
         };
@@ -372,14 +372,14 @@ async function scan(accounts) {
 
             execFileSync("magick", [shot, "-crop", `${cw}x${ch}+${offsetX}+${offsetY}`, "+repage", "-resize", "200%", "-colorspace", "Gray", crop], { stdio: "pipe" });
 
-            const { foundCaptcha, pos } = cariTombolDiGrid(crop, offsetX, offsetY);
+            const { foundCheck, pos } = cariTombolDiGrid(crop, offsetX, offsetY);
 
-            if (foundCaptcha) {
-                if (!acc.captcha) {
+            if (foundCheck) {
+                if (!acc.check) {
                     console.log(`[${acc.username}] ⚠️ Terlihat "Press and hold", mencoba menahan otomatis...`);
-                    setStatus(acc, "Menahan Captcha");
+                    setStatus(acc, "Menahan Check");
                 }
-                acc.captcha = true;
+                acc.check = true;
 
                 if (pos) {
                     console.log(`[${acc.username}] Menahan di ${pos.x},${pos.y}`);
@@ -406,9 +406,9 @@ async function scan(accounts) {
                     execFileSync("magick", [shot, "-crop", `${cw}x${ch}+${offsetX}+${offsetY}`, "+repage", "-resize", "200%", "-colorspace", "Gray", crop], { stdio: "pipe" });
                     const hasilAkhir = cariTombolDiGrid(crop, offsetX, offsetY);
 
-                    if (!hasilAkhir.foundCaptcha) {
-                        console.log(`[${acc.username}] ✅ Captcha berhasil dilewati!`);
-                        acc.captcha = false;
+                    if (!hasilAkhir.foundCheck) {
+                        console.log(`[${acc.username}] ✅ Check berhasil dilewati!`);
+                        acc.check = false;
                         acc.offlineSince = null;
                         acc.needsCheck = false;
                     } else {
@@ -420,8 +420,8 @@ async function scan(accounts) {
                     await notify(`⚠️ ${acc.username} kena "Press and hold" (koordinat tidak terbaca). Cek Redfinger.`);
                 }
             } else {
-                if (acc.captcha) acc.offlineSince = null;
-                acc.captcha = false;
+                if (acc.check) acc.offlineSince = null;
+                acc.check = false;
             }
         }
     } catch (e) {
@@ -474,7 +474,7 @@ async function start() {
             const status = await inGame(acc);
             if (status === null) continue;
             acc.checked = Date.now();
-            if (acc.captcha) {
+            if (acc.check) {
                 setStatus(acc, "Perlu dicek");
                 continue;
             }
