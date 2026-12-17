@@ -12,9 +12,9 @@ const CONFIG = path.join(BASE, "config.json");
 const PACKAGES = [..."uvwxyzsrqp"].map(c => "com.roblox.clien" + c);
 
 const CHECK_INTERVAL = 10000;  // jeda cek status
-const REJOIN_AFTER = 90000;    // rejoin jika keluar game selama ini
-const JOIN_TIMEOUT = 150000;   // batas tunggu masuk game
-const BATAS_TAHAN_MS = 30000;  // pengaman: lepas tahanan setelah 30 detik
+const REJOIN_AFTER = 50000;    // rejoin jika keluar game selama ini
+const JOIN_TIMEOUT = 50000;   // batas tunggu masuk game
+const BATAS_TAHAN_MS = 20000;  // pengaman: lepas tahanan setelah 30 detik
 const TARGET_WORDS = ["press", "katakeduanyaapa"]; // kata kunci captcha untuk ditahan
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
