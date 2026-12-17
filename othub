@@ -12,7 +12,7 @@ const CONFIG = path.join(BASE, "config.json");
 const PACKAGES = [..."uvwxyzsrqp"].map(c => "com.roblox.clien" + c);
 
 const CHECK_INTERVAL = 10000;  // jeda cek status
-const REJOIN_AFTER = 90000;    // rejoin jika di luar game selama 90 detik
+const REJOIN_AFTER = 50000;    // rejoin jika di luar game selama 90 detik
 const JOIN_TIMEOUT = 50000;   // batas tunggu masuk game
 const BATAS_TAHAN_MS = 20000;  // pengaman: lepas tahanan setelah 30 detik
 const TARGET_WORDS = ["press", "katakeduanyaapa"]; // kata kunci captcha untuk ditahan
@@ -143,8 +143,31 @@ COMMIT;
 
 
 // ---------- FULL RESET CLIENT SETIAP LAUNCH / REJOIN ----------
-// Backup hanya preferensi posisi jendela App Cloner; data Roblox lainnya
-// dihapus oleh pm clear lalu cookie akun dipasang kembali.
+// Simpan izin runtime yang sudah granted sebelum pm clear, lalu pulihkan
+// hanya izin yang memang sudah diberikan sebelumnya.
+function snapshotRuntimePermissions(pkg) {
+    const dump = su(`dumpsys package ${pkg}`);
+    const granted = new Set();
+    const re = /^\s*(android\.permission\.[A-Z0-9_]+):\s*granted=true\b/gm;
+    let match;
+    while ((match = re.exec(dump)) !== null) granted.add(match[1]);
+    return [...granted];
+}
+
+function restoreRuntimePermissions(pkg, permissions) {
+    let restored = 0;
+    for (const permission of permissions) {
+        try {
+            su(`pm grant ${pkg} ${permission}`);
+            restored++;
+        } catch (e) {
+            // Beberapa izin versi Android tidak bisa diberikan lewat pm grant.
+            console.log(`[!] Izin ${permission} tidak dapat dipulihkan otomatis.`);
+        }
+    }
+    return restored;
+}
+
 async function fullResetClient(acc) {
     if (!PACKAGES.includes(acc.package)) {
         throw new Error("Package client tidak dikenal; reset dibatalkan demi keamanan.");
@@ -158,7 +181,16 @@ async function fullResetClient(acc) {
     try {
         su(`am force-stop ${acc.package}`);
 
-        // Simpan preferensi App Cloner agar layout jendela tidak hilang.
+        // Catat izin runtime yang sebelumnya sudah diberikan.
+        let previousPermissions = [];
+        try {
+            previousPermissions = snapshotRuntimePermissions(acc.package);
+            console.log(`[${acc.username}] Menyimpan ${previousPermissions.length} izin aplikasi...`);
+        } catch {
+            console.log(`[${acc.username}] Tidak bisa membaca status izin sebelumnya.`);
+        }
+
+        // Simpan preferensi posisi jendela App Cloner jika tersedia.
         try {
             su(`[ -f '${prefs}' ] && cp '${prefs}' '${backup}'`);
             hasPrefs = fs.existsSync(backup);
@@ -181,6 +213,12 @@ async function fullResetClient(acc) {
             } catch {}
         }
 
+        // Pulihkan izin yang sudah granted sebelum reset; tidak menambah izin baru.
+        const restored = restoreRuntimePermissions(acc.package, previousPermissions);
+        if (previousPermissions.length) {
+            console.log(`[${acc.username}] Izin dipulihkan: ${restored}/${previousPermissions.length}.`);
+        }
+
         su(`am force-stop ${acc.package}`);
         if (!dbReady) {
             throw new Error("Database Cookies belum dibuat setelah client dibuka. Coba buka Roblox manual sekali.");
@@ -198,7 +236,7 @@ async function fullResetClient(acc) {
             throw new Error("Inject cookie setelah full reset gagal.");
         }
 
-        console.log(`[${acc.username}] Full reset + inject selesai.`);
+        console.log(`[${acc.username}] Full reset + izin + inject selesai.`);
         return true;
     } finally {
         try { su(`am force-stop ${acc.package}`); } catch {}
