@@ -264,7 +264,7 @@ async function launch(acc, link, id) {
     const end = Date.now() + JOIN_TIMEOUT;
     while (Date.now() < end && id === run) {
         await sleep(CHECK_INTERVAL);
-        await scan([acc]);
+        await scan(active);
         if (!acc.captcha && await inGame(acc)) {
             setStatus(acc, "In game");
             return console.log(`[${acc.username}] ✅ Masuk game`);
@@ -339,8 +339,8 @@ function cariTombolDiGrid(cropFile, offsetX, offsetY) {
         // Bagi 2 karena gambar crop di-resize 200%
         words.push({
             teks,
-            x: offsetX + Math.round(left + width / 2),
-            y: offsetY + Math.round(top + height / 2)
+            x: offsetX + Math.round((left + width / 2) / 2),
+            y: offsetY + Math.round((top + height / 2) / 2)
         });
     }
 
@@ -370,7 +370,7 @@ async function scan(accounts) {
             const offsetY = Math.floor(acc.slot / cols) * ch;
             const crop = path.join(work, `crop_${acc.slot}.png`);
 
-            execFileSync("magick", [shot, "-crop", `${cw}x${ch}+${offsetX}+${offsetY}`, "+repage", "-resize", "100%", "-colorspace", "Gray", crop], { stdio: "pipe" });
+            execFileSync("magick", [shot, "-crop", `${cw}x${ch}+${offsetX}+${offsetY}`, "+repage", "-resize", "200%", "-colorspace", "Gray", crop], { stdio: "pipe" });
 
             const { foundCaptcha, pos } = cariTombolDiGrid(crop, offsetX, offsetY);
 
@@ -388,10 +388,10 @@ async function scan(accounts) {
                         const mulai = Date.now();
                         let hilang = 0;
 
-                        while (running && hilang < 1 && Date.now() - mulai < BATAS_TAHAN_MS) {
+                        while (running && hilang < 3 && Date.now() - mulai < BATAS_TAHAN_MS) {
                             await sleep(500);
                             su(`screencap -p '${shot}' && chmod 644 '${shot}'`);
-                            execFileSync("magick", [shot, "-crop", `${cw}x${ch}+${offsetX}+${offsetY}`, "+repage", "-resize", "100%", "-colorspace", "Gray", crop], { stdio: "pipe" });
+                            execFileSync("magick", [shot, "-crop", `${cw}x${ch}+${offsetX}+${offsetY}`, "+repage", "-resize", "200%", "-colorspace", "Gray", crop], { stdio: "pipe" });
                             const cekUlang = cariTombolDiGrid(crop, offsetX, offsetY);
                             hilang = cekUlang.foundPress ? 0 : hilang + 1;
                         }
@@ -403,7 +403,7 @@ async function scan(accounts) {
                     // Verifikasi ulang setelah dilepas
                     await sleep(1500);
                     su(`screencap -p '${shot}' && chmod 644 '${shot}'`);
-                    execFileSync("magick", [shot, "-crop", `${cw}x${ch}+${offsetX}+${offsetY}`, "+repage", "-resize", "100%", "-colorspace", "Gray", crop], { stdio: "pipe" });
+                    execFileSync("magick", [shot, "-crop", `${cw}x${ch}+${offsetX}+${offsetY}`, "+repage", "-resize", "200%", "-colorspace", "Gray", crop], { stdio: "pipe" });
                     const hasilAkhir = cariTombolDiGrid(crop, offsetX, offsetY);
 
                     if (!hasilAkhir.foundCaptcha) {
