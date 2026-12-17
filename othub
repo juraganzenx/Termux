@@ -15,7 +15,7 @@ const CHECK_INTERVAL = 10000;  // jeda cek status
 const REJOIN_AFTER = 50000;    // rejoin jika keluar game selama 90 detik
 const JOIN_TIMEOUT = 50000;   // batas tunggu awal masuk game
 const BATAS_TAHAN_MS = 20000;  // pengaman: lepas tahanan setelah 30 detik
-const TARGET_WORDS = ["press", "and"]; // kata kunci check untuk ditahan
+const TARGET_WORDS = ["press", "reference"]; // kata kunci check untuk ditahan
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const bersih = teks => teks.replace(/[^A-Za-z0-9]/g, "").toLowerCase();
