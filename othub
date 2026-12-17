@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// ROBLOX HUB V2 1806 + NOTIF CAPTCHA + AUTO POTRAIT - panel web (diatur dari PC) (Termux + root, Node 18+)
+// ROBLOX HUB V2 1806 + AUTO PRESS CAPTCHA - panel web (diatur dari PC) (Termux + root, Node 18+)
 
 const fs = require("fs");
 const path = require("path");
@@ -12,10 +12,13 @@ const CONFIG = path.join(BASE, "config.json");
 const PACKAGES = [..."uvwxyzsrqp"].map(c => "com.roblox.clien" + c);
 
 const CHECK_INTERVAL = 10000;  // jeda cek status
-const REJOIN_AFTER = 30000;    // rejoin jika keluar game selama ini
-const JOIN_TIMEOUT = 50000;   // batas tunggu masuk game
+const REJOIN_AFTER = 90000;    // rejoin jika keluar game selama ini
+const JOIN_TIMEOUT = 150000;   // batas tunggu masuk game
+const BATAS_TAHAN_MS = 30000;  // pengaman: lepas tahanan setelah 30 detik
+const TARGET_WORDS = ["press", "katakeduanyaapa"]; // kata kunci captcha untuk ditahan
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+const bersih = teks => teks.replace(/[^A-Za-z0-9]/g, "").toLowerCase();
 
 // ---------- CONFIG ----------
 function load() {
@@ -70,8 +73,16 @@ async function inGame(acc) {
     }
 }
 
-// ---------- ROOT ----------
+// ---------- ROOT & TOUCH ----------
 const su = cmd => execFileSync("su", ["-c", cmd], { stdio: "pipe", maxBuffer: 10 * 1024 * 1024 }).toString().trim();
+
+let touchShell = null;
+function sentuh(aksi, { x, y }) {
+    if (!touchShell || touchShell.killed) {
+        touchShell = spawn("su", [], { stdio: ["pipe", "ignore", "ignore"] });
+    }
+    touchShell.stdin.write(`input motionevent ${aksi} ${x} ${y}\n`);
+}
 
 function ready() {
     try { su("id"); } catch { console.log("[!] Root tidak tersedia."); return false; }
@@ -126,40 +137,12 @@ COMMIT;
     }
 }
 
-// ---------- AUTO POTRAIT ----------
-const coba = cmd => { try { return su(cmd); } catch { return ""; } };
-
-// Kunci layar ke potrait, termasuk saat aplikasi minta landscape
-function potret() {
-    const m = coba("wm size").match(/(\d+)x(\d+)/);
-    const rot = m && Number(m[1]) > Number(m[2]) ? 1 : 0; // 1 = layar asli landscape
-    coba("settings put system accelerometer_rotation 0");
-    coba(`settings put system user_rotation ${rot}`);
-    coba("wm set-fix-to-user-rotation enabled");     // Android 10-11
-    coba("wm fixed-to-user-rotation enabled");       // Android 12+
-    coba("wm set-ignore-orientation-request true");  // Android 12+
-}
-
-// Kembalikan rotasi ke normal
-function pulihkan() {
-    coba("wm set-ignore-orientation-request false");
-    coba("wm fixed-to-user-rotation default");
-    coba("wm set-fix-to-user-rotation disabled");
-    coba("settings put system accelerometer_rotation 1");
-}
-
 // ---------- GRID ----------
 function screenSize() {
     // cur= mengikuti rotasi layar saat ini
     const m = su("dumpsys window displays").match(/cur=(\d+)x(\d+)/)
         || su("wm size").match(/(\d+)x(\d+)/);
     return [Number(m[1]), Number(m[2])];
-}
-
-// Baris lebih banyak daripada kolom, cocok untuk potrait
-function grid(total) {
-    const rows = Math.ceil(Math.sqrt(total));
-    return [Math.ceil(total / rows), rows];
 }
 
 // Posisi jendela disimpan clone (App Cloner) di preferences.
@@ -169,7 +152,8 @@ function arrange(acc) {
     let work;
     try {
         const [w, h] = screenSize();
-        const [cols, rows] = grid(acc.total);
+        const cols = Math.ceil(Math.sqrt(acc.total));
+        const rows = Math.ceil(acc.total / cols);
         const cw = Math.floor(w / cols);
         const ch = Math.floor(h / rows);
         const x = (acc.slot % cols) * cw;
@@ -263,24 +247,15 @@ function parseServerLink(text) {
     return null;
 }
 
-const jalan = pkg => { try { return !!su("pidof " + pkg); } catch { return false; } };
-
 async function launch(acc, link, id) {
     console.log(`\n[${acc.username}] Membuka Roblox...`);
     setStatus(acc, "Membuka");
-    acc.manual = false;
-    acc.needsCheck = false;
-    const hidup = active.filter(a => a !== acc && jalan(a.package));
     acc.captcha = false;
     try {
         su(`am force-stop ${acc.package}`);
         await sleep(3000);
-        potret();
         arrange(acc);
         su(`am start -a android.intent.action.VIEW -d '${link}' -p ${acc.package}`);
-        await sleep(5000);
-        potret();
-        for (const a of hidup) if (!jalan(a.package)) console.log("[!] " + a.username + " ikut tertutup saat membuka " + acc.username);
     } catch (e) {
         console.log(`[${acc.username}] Gagal launch.`);
         return;
@@ -313,8 +288,7 @@ console.log = (...a) => {
 
 // ---------- NOTIF DISCORD ----------
 async function notify(text) {
-    const { webhook: url, name, notif } = load();
-    if (notif === false) return false;
+    const { webhook: url, name } = load();
     if (name) text = `[${name}] ${text}`;
     if (!url) return false;
     try {
@@ -341,17 +315,44 @@ async function setWebhook(value) {
     cfg.webhook = url;
     save(cfg);
     if (!url) return "Notif dimatikan.";
-    if (cfg.notif === false) return "Webhook disimpan, notif sedang OFF.";
     return (await notify("✅ Notif Roblox Hub aktif.")) ? "Notif aktif, cek Discord." : "Disimpan, tapi tes gagal.";
 }
 
-// ---------- CEK LAYAR (hanya deteksi) ----------
-const CAPTCHA_RE = /press\s+and\s+hold/i;
+// ---------- CEK LAYAR & AUTO PRESS CAPTCHA ----------
+const CAPTCHA_RE = /press/i;
 let ocrWarned = false;
 
-const adaVerifikasi = file => CAPTCHA_RE.test(
-    execFileSync("tesseract", [file, "stdout", "-l", "eng", "--psm", "11"], { stdio: "pipe" })
-        .toString().replace(/\s+/g, " "));
+// Mencari titik tengah teks target pada crop jendela akun, mengembalikan {x, y} layar penuh
+function cariTombolDiGrid(cropFile, offsetX, offsetY) {
+    const tsv = execFileSync("tesseract", [cropFile, "stdout", "-l", "eng", "--oem", "1", "--psm", "11", "tsv"], { stdio: "pipe" }).toString();
+
+    let fullText = "";
+    const words = [];
+
+    for (const baris of tsv.split("\n")) {
+        const k = baris.trim().split("\t");
+        if (k.length < 12 || k[0] !== "5" || Number(k[10]) < 40) continue;
+        const teks = bersih(k[11]);
+        if (!teks) continue;
+        fullText += teks + " ";
+        const [left, top, width, height] = k.slice(6, 10).map(Number);
+        // Bagi 2 karena gambar crop di-resize 200%
+        words.push({
+            teks,
+            x: offsetX + Math.round(left + width / 2),
+            y: offsetY + Math.round(top + height / 2)
+        });
+    }
+
+    const foundCaptcha = CAPTCHA_RE.test(fullText);
+        const targetWord = words.find(w => w.teks === "press");
+        
+        return {
+            foundCaptcha,
+            foundPress: words.some(w => w.teks === "press"),
+            pos: targetWord ? { x: targetWord.x, y: targetWord.y } : null
+        };
+}
 
 async function scan(accounts) {
     let work;
@@ -362,26 +363,65 @@ async function scan(accounts) {
         const [w, h] = screenSize();
 
         for (const acc of accounts) {
-            const [cols, rows] = grid(acc.total);
+            const cols = Math.ceil(Math.sqrt(acc.total));
             const cw = Math.floor(w / cols);
-            const ch = Math.floor(h / rows);
+            const ch = Math.floor(h / Math.ceil(acc.total / cols));
             const offsetX = (acc.slot % cols) * cw;
             const offsetY = Math.floor(acc.slot / cols) * ch;
             const crop = path.join(work, `crop_${acc.slot}.png`);
 
             execFileSync("magick", [shot, "-crop", `${cw}x${ch}+${offsetX}+${offsetY}`, "+repage", "-resize", "100%", "-colorspace", "Gray", crop], { stdio: "pipe" });
 
-            if (!adaVerifikasi(crop)) {
+            const { foundCaptcha, pos } = cariTombolDiGrid(crop, offsetX, offsetY);
+
+            if (foundCaptcha) {
+                if (!acc.captcha) {
+                    console.log(`[${acc.username}] ⚠️ Terlihat "Press and hold", mencoba menahan otomatis...`);
+                    setStatus(acc, "Menahan Captcha");
+                }
+                acc.captcha = true;
+
+                if (pos) {
+                    console.log(`[${acc.username}] Menahan di ${pos.x},${pos.y}`);
+                    try {
+                        sentuh("DOWN", pos);
+                        const mulai = Date.now();
+                        let hilang = 0;
+
+                        while (running && hilang < 1 && Date.now() - mulai < BATAS_TAHAN_MS) {
+                            await sleep(500);
+                            su(`screencap -p '${shot}' && chmod 644 '${shot}'`);
+                            execFileSync("magick", [shot, "-crop", `${cw}x${ch}+${offsetX}+${offsetY}`, "+repage", "-resize", "100%", "-colorspace", "Gray", crop], { stdio: "pipe" });
+                            const cekUlang = cariTombolDiGrid(crop, offsetX, offsetY);
+                            hilang = cekUlang.foundPress ? 0 : hilang + 1;
+                        }
+                    } finally {
+                        sentuh("UP", pos);
+                        console.log(`[${acc.username}] Tahanan dilepas.`);
+                    }
+
+                    // Verifikasi ulang setelah dilepas
+                    await sleep(1500);
+                    su(`screencap -p '${shot}' && chmod 644 '${shot}'`);
+                    execFileSync("magick", [shot, "-crop", `${cw}x${ch}+${offsetX}+${offsetY}`, "+repage", "-resize", "100%", "-colorspace", "Gray", crop], { stdio: "pipe" });
+                    const hasilAkhir = cariTombolDiGrid(crop, offsetX, offsetY);
+
+                    if (!hasilAkhir.foundCaptcha) {
+                        console.log(`[${acc.username}] ✅ Captcha berhasil dilewati!`);
+                        acc.captcha = false;
+                        acc.offlineSince = null;
+                        acc.needsCheck = false;
+                    } else {
+                        setStatus(acc, "Perlu dicek");
+                        await notify(`⚠️ ${acc.username} gagal auto-hold "Press and hold". Cek Redfinger.`);
+                    }
+                } else {
+                    setStatus(acc, "Perlu dicek");
+                    await notify(`⚠️ ${acc.username} kena "Press and hold" (koordinat tidak terbaca). Cek Redfinger.`);
+                }
+            } else {
+                if (acc.captcha) acc.offlineSince = null;
                 acc.captcha = false;
-                acc.diberitahu = false;
-                continue;
-            }
-            acc.captcha = true;
-            setStatus(acc, "Perlu dicek");
-            if (!acc.diberitahu) {
-                acc.diberitahu = true;
-                console.log(`[${acc.username}] Verifikasi terdeteksi, selesaikan manual.`);
-                await notify(`⚠️ ${acc.username} kena verifikasi, selesaikan manual di Redfinger.`);
             }
         }
     } catch (e) {
@@ -397,16 +437,6 @@ let run = 0;          // berubah setiap Mulai/Stop
 let running = false;
 let active = [];
 
-async function rejoinManual(list, link, id) {
-    for (const acc of list) {
-        if (!acc.manual || id !== run) continue;
-        console.log("[" + acc.username + "] Rejoin manual...");
-        acc.rejoins = (acc.rejoins || 0) + 1;
-        acc.offlineSince = null;
-        await launch(acc, link, id);
-    }
-}
-
 async function start() {
     const cfg = load();
     if (!cfg.accounts.length) throw new Error("Akun belum diisi.");
@@ -415,7 +445,6 @@ async function start() {
     const id = ++run;
     running = true;
     active = [];
-    potret();
 
     const list = [];
     for (const acc of cfg.accounts) {
@@ -438,32 +467,32 @@ async function start() {
     if (id !== run) return;
     console.log("Monitoring berjalan, cek tiap 10 detik.");
     while (id === run) {
-        for (let i = 0; i < 10 && id === run && !list.some(a => a.manual); i++) await sleep(1000);
-        if (id !== run) return;
-        potret(); // jaga tetap potrait
-        await rejoinManual(list, cfg.server.link, id);
+        await sleep(CHECK_INTERVAL);
         await scan(list);
         for (const acc of list) {
             if (id !== run) return;
-            await rejoinManual(list, cfg.server.link, id);
             const status = await inGame(acc);
             if (status === null) continue;
             acc.checked = Date.now();
-
+            if (acc.captcha) {
+                setStatus(acc, "Perlu dicek");
+                continue;
+            }
             if (acc.wasInGame !== status) {
-                console.log(`[${acc.username}] ${status ? "Di dalam game" : "Keluar dari game, rejoin jika 30 detik belum kembali"}`);
+                console.log(`[${acc.username}] ${status ? "Di dalam game" : "Keluar dari game, rejoin jika 90 detik belum kembali"}`);
                 acc.wasInGame = status;
             }
-            if (status && !acc.captcha) {
+            if (status) {
                 setStatus(acc, "In game");
                 acc.offlineSince = null;
                 acc.needsCheck = false;
                 continue;
             }
-            // Selama di luar game, coba lagi setelah jeda REJOIN_AFTER
-            setStatus(acc, acc.captcha || acc.needsCheck ? "Perlu dicek" : "Di luar game");
+            // Gagal masuk sebelumnya tetap dicoba lagi, tapi jedanya 5 menit
+            const jeda = acc.needsCheck ? 5 * 60000 : REJOIN_AFTER;
+            if (!acc.needsCheck) setStatus(acc, "Di luar game");
             acc.offlineSince ||= Date.now();
-            if (Date.now() - acc.offlineSince >= REJOIN_AFTER) {
+            if (Date.now() - acc.offlineSince >= jeda) {
                 console.log(`[${acc.username}] Rejoin...`);
                 acc.rejoins = (acc.rejoins || 0) + 1;
                 await launch(acc, cfg.server.link, id);
@@ -476,7 +505,10 @@ async function start() {
 function stop() {
     run++;
     running = false;
-    pulihkan();
+    if (touchShell && !touchShell.killed) {
+        touchShell.stdin.end();
+        touchShell = null;
+    }
     console.log("Dihentikan.");
 }
 
@@ -645,7 +677,7 @@ async function gabung(url, key, id, name) {
             if (tersambung !== true) console.log("[+] Tersambung ke HP utama.");
             tersambung = true;
             for (const { n, cmd, body } of commands) {
-                if (!/^(start|stop|accounts|server|remove|webhook|rejoin|toggle)$/.test(cmd)) continue;
+                if (!/^(start|stop|accounts|server|remove|webhook)$/.test(cmd)) continue;
                 action(cmd, body).then(
                     message => results.push({ n, ok: true, message }),
                     e => results.push({ n, ok: false, message: e.message }));
@@ -664,17 +696,6 @@ async function action(name, body) {
     if (name === "stop") { stop(); return "Dihentikan."; }
     if (name === "webhook") return setWebhook(body.value);
     if (name === "device-remove") { agents.delete(body.id); return "HP dihapus dari daftar."; }
-    if (name === "toggle") {
-        if (body.name !== "notif") throw new Error("Toggle tidak dikenal.");
-        save({ ...load(), notif: !!body.value });
-        return "Notif " + (body.value ? "ON" : "OFF");
-    }
-    if (name === "rejoin") {
-        const acc = running && active.find(a => a.userId === body.userId);
-        if (!acc) throw new Error("Akun belum berjalan. Tekan Mulai dulu.");
-        acc.manual = true;
-        return "Rejoin " + acc.username + " dijadwalkan.";
-    }
     if (running) throw new Error("Stop dulu sebelum mengubah atau memulai.");
     if (busy) throw new Error("Masih memproses, tunggu sebentar.");
     busy = true;
@@ -695,7 +716,6 @@ function state() {
     return {
         running,
         server: cfg.server?.type || "belum diisi",
-        notif: cfg.notif !== false,
         logs,
         accounts: cfg.accounts.map(c => {
             const a = active.find(x => x.userId === c.userId) || {};
@@ -725,7 +745,7 @@ button{background:var(--card);cursor:pointer;font-weight:500}button:hover{border
 .phone{text-align:left;border-radius:18px;padding:12px;border-width:2px}
 .phone.on{border-color:var(--accent)}
 .phone b,.phone small{display:block}small,.dim{color:var(--dim)}
-.screen{display:grid;grid-template-columns:repeat(var(--cols),1fr);gap:3px;height:120px;width:74px;margin:10px 0 0;padding:5px;background:var(--bg);border-radius:10px}
+.screen{display:grid;grid-template-columns:repeat(var(--cols),1fr);gap:3px;height:74px;margin:10px 0 0;padding:5px;background:var(--bg);border-radius:10px}
 .screen i{border-radius:3px;background:var(--line)}
 .ok{--c:var(--ok)}.warn{--c:var(--warn)}.bad{--c:var(--bad)}
 .screen i.ok,.screen i.warn,.screen i.bad{background:var(--c)}
@@ -743,7 +763,6 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:240px;overflow:auto;f
 <p class="dim">Untuk menambah HP: jalankan skrip di HP itu, pilih "Masukkan link", lalu tempel link panel ini.</p>
 <section><div class="bar"><div><h2 id="title"></h2><span class="dim" id="info"></span></div>
 <div><button class="primary" onclick="send('start')">Mulai</button> <button onclick="send('stop')">Stop</button> <button class="danger" id="del" hidden onclick="hapusHp()">Hapus HP</button></div></div>
-<p><button id="tn" onclick="toggle('notif')">Notif</button></p>
 <div id="list"></div></section>
 <details><summary>Tambah akun</summary><textarea id="cookies" rows="5" placeholder="username1:password1:cookie1&#10;username2:password2:cookie2" style="-webkit-text-security:disc"></textarea>
 <button class="primary" onclick="send('accounts',{text:$('cookies').value})">Tambah akun</button></details>
@@ -791,8 +810,6 @@ function hapusHp() {
   const v = devices.find(v => v.id === selected);
   if (v && v.id && confirm("Hapus " + v.name + " dari daftar?")) send("device-remove", {id: v.id}, "");
 }
-let cur = {};
-function toggle(n) { send("toggle", {name: n, value: !(cur[n] !== false)}); }
 function pick(id) {
   selected = id;
   for (const f of ["cookies", "value", "hook"]) $(f).value = "";
@@ -814,8 +831,7 @@ async function refresh() {
       tile.setAttribute("aria-pressed", v.id === selected);
       // layar mini: susunan kotaknya sama dengan grid jendela Roblox
       const screen = el("span", "screen"), accs = s ? s.accounts : [];
-      const n = accs.length || 1;
-      screen.style.setProperty("--cols", Math.ceil(n / Math.ceil(Math.sqrt(n))));
+      screen.style.setProperty("--cols", Math.ceil(Math.sqrt(accs.length || 1)));
       screen.append(...accs.map(a => el("i", warna(a.status))));
       const ringkas = !s ? "Offline" : (s.running ? "Berjalan, " : "Berhenti, ") + accs.filter(a => a.status === "In game").length + "/" + accs.length + " in game";
       tile.append(el("b", "", v.name), el("small", s ? "" : "danger", ringkas), screen);
@@ -825,18 +841,13 @@ async function refresh() {
     $("title").textContent = devices[i].name;
     $("del").hidden = !selected;
     if (!d) { $("list").replaceChildren(); $("log").textContent = ""; throw 0; }
-    cur = d;
-    $("tn").textContent = "Notif: " + (d.notif !== false ? "ON" : "OFF");
     $("info").textContent = (d.running ? "Berjalan" : "Berhenti") + " | Server: " + d.server;
     $("list").replaceChildren(...d.accounts.map(a => {
       const row = el("div", "acc"), info = el("div", "");
       info.append(el("b", "", a.name), el("br", ""), el("small", "", "Rejoin " + a.rejoins + (a.checked === null ? ", belum dicek" : ", dicek " + a.checked + " dtk lalu")));
       const del = el("button", "danger", "Hapus");
       del.onclick = () => { if (confirm("Hapus " + a.name + " di " + devices[i].name + "?")) send("remove", {userId: a.id}); };
-      const rj = el("button", "", "Rejoin");
-      rj.disabled = !d.running;
-      rj.onclick = () => send("rejoin", {userId: a.id}, devices[i].id);
-      row.append(info, el("span", "badge " + warna(a.status), a.status), rj, del);
+      row.append(info, el("span", "badge " + warna(a.status), a.status), del);
       return row;
     }));
     if (!d.accounts.length) $("list").append(el("p", "dim", "Belum ada akun. Buka Tambah akun untuk mengisinya."));
@@ -872,7 +883,7 @@ require("http").createServer(async (req, res) => {
             return reply(200, [...agents].map(([id, a]) => ({ id, name: a.name })));
         }
         // /api/d/<id>/<perintah> untuk HP tambahan
-        const [, id, cmd] = url.pathname.match(/^\/api\/d\/(\w+)\/(state|start|stop|accounts|server|remove|webhook|rejoin|toggle)$/) || [];
+        const [, id, cmd] = url.pathname.match(/^\/api\/d\/(\w+)\/(state|start|stop|accounts|server|remove|webhook)$/) || [];
         const dev = id && agents.get(id);
         if (id && !dev) throw new Error("HP tidak ditemukan.");
         if (cmd === "state") {
@@ -934,6 +945,6 @@ async function mulai() {
 }
 mulai();
 process.on("SIGINT", () => {
-    if (running) pulihkan();
+    if (touchShell && !touchShell.killed) touchShell.stdin.end();
     process.exit(0);
 });
