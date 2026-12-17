@@ -317,8 +317,8 @@ function cariTombolDiGrid(cropFile, offsetX, offsetY) {
         // Bagi 2 karena gambar crop di-resize 200%
         words.push({
             teks,
-            x: offsetX + Math.round(left + width / 2),
-            y: offsetY + Math.round(top + height / 2)
+            x: offsetX + Math.round(left + width / 2) + Math.floor(Math.random() * 31) - 15,
+            y: offsetY + Math.round(top + height / 2) + Math.floor(Math.random() * 17) - 8
         });
     }
 
