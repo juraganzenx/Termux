@@ -324,7 +324,7 @@ let ocrWarned = false;
 
 // Mencari titik tengah teks target pada crop jendela akun, mengembalikan {x, y} layar penuh
 function cariTombolDiGrid(cropFile, offsetX, offsetY) {
-    const tsv = execFileSync("tesseract", [cropFile, "stdout", "-l", "eng", "--oem", "1", "--psm", "11", "tsv"], { stdio: "pipe" }).toString();
+    const tsv = execFileSync("tesseract", [cropFile, "stdout", "-l", "eng", "--oem", "1", "--psm", "7", "tsv"], { stdio: "pipe" }).toString();
 
     let fullText = "";
     const words = [];
