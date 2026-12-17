@@ -12,7 +12,7 @@ const CONFIG = path.join(BASE, "config.json");
 const PACKAGES = [..."uvwxyzsrqp"].map(c => "com.roblox.clien" + c);
 
 const CHECK_INTERVAL = 10000;  // jeda cek status
-const REJOIN_AFTER = 50000;    // rejoin jika di luar game selama 90 detik
+const REJOIN_AFTER = 90000;    // rejoin jika di luar game selama 90 detik
 const JOIN_TIMEOUT = 50000;   // batas tunggu masuk game
 const BATAS_TAHAN_MS = 20000;  // pengaman: lepas tahanan setelah 30 detik
 const TARGET_WORDS = ["press", "katakeduanyaapa"]; // kata kunci captcha untuk ditahan
@@ -137,109 +137,6 @@ COMMIT;
         console.log(`[!] Inject gagal (${acc.username}): ${detail.split("\n")[0]}`);
         return false;
     } finally {
-        fs.rmSync(work, { recursive: true, force: true });
-    }
-}
-
-
-// ---------- FULL RESET CLIENT SETIAP LAUNCH / REJOIN ----------
-// Simpan izin runtime yang sudah granted sebelum pm clear, lalu pulihkan
-// hanya izin yang memang sudah diberikan sebelumnya.
-function snapshotRuntimePermissions(pkg) {
-    const dump = su(`dumpsys package ${pkg}`);
-    const granted = new Set();
-    const re = /^\s*(android\.permission\.[A-Z0-9_]+):\s*granted=true\b/gm;
-    let match;
-    while ((match = re.exec(dump)) !== null) granted.add(match[1]);
-    return [...granted];
-}
-
-function restoreRuntimePermissions(pkg, permissions) {
-    let restored = 0;
-    for (const permission of permissions) {
-        try {
-            su(`pm grant ${pkg} ${permission}`);
-            restored++;
-        } catch (e) {
-            // Beberapa izin versi Android tidak bisa diberikan lewat pm grant.
-            console.log(`[!] Izin ${permission} tidak dapat dipulihkan otomatis.`);
-        }
-    }
-    return restored;
-}
-
-async function fullResetClient(acc) {
-    if (!PACKAGES.includes(acc.package)) {
-        throw new Error("Package client tidak dikenal; reset dibatalkan demi keamanan.");
-    }
-    const prefs = `/data/data/${acc.package}/shared_prefs/${acc.package}_preferences.xml`;
-    const db = `/data/data/${acc.package}/app_webview/Default/Cookies`;
-    const work = fs.mkdtempSync(path.join(process.env.HOME, "rbx_reset."));
-    const backup = path.join(work, "cloner_preferences.xml");
-    let hasPrefs = false;
-
-    try {
-        su(`am force-stop ${acc.package}`);
-
-        // Catat izin runtime yang sebelumnya sudah diberikan.
-        let previousPermissions = [];
-        try {
-            previousPermissions = snapshotRuntimePermissions(acc.package);
-            console.log(`[${acc.username}] Menyimpan ${previousPermissions.length} izin aplikasi...`);
-        } catch {
-            console.log(`[${acc.username}] Tidak bisa membaca status izin sebelumnya.`);
-        }
-
-        // Simpan preferensi posisi jendela App Cloner jika tersedia.
-        try {
-            su(`[ -f '${prefs}' ] && cp '${prefs}' '${backup}'`);
-            hasPrefs = fs.existsSync(backup);
-        } catch {}
-
-        console.log(`[${acc.username}] Menghapus seluruh data client...`);
-        su(`pm clear ${acc.package}`);
-
-        // Jalankan sekali agar Android/WebView membuat database Cookies baru.
-        su(`monkey -p ${acc.package} 1`);
-
-        const deadline = Date.now() + 30000;
-        let dbReady = false;
-        while (Date.now() < deadline) {
-            await sleep(1000);
-            try {
-                su(`[ -f '${db}' ]`);
-                dbReady = true;
-                break;
-            } catch {}
-        }
-
-        // Pulihkan izin yang sudah granted sebelum reset; tidak menambah izin baru.
-        const restored = restoreRuntimePermissions(acc.package, previousPermissions);
-        if (previousPermissions.length) {
-            console.log(`[${acc.username}] Izin dipulihkan: ${restored}/${previousPermissions.length}.`);
-        }
-
-        su(`am force-stop ${acc.package}`);
-        if (!dbReady) {
-            throw new Error("Database Cookies belum dibuat setelah client dibuka. Coba buka Roblox manual sekali.");
-        }
-
-        // Pulihkan preferensi posisi jendela setelah data package dibuat ulang.
-        if (hasPrefs) {
-            const uid = su(`stat -c %u /data/data/${acc.package}`);
-            su(`mkdir -p '/data/data/${acc.package}/shared_prefs'`);
-            su(`cp '${backup}' '${prefs}' && chown ${uid}:${uid} '${prefs}' && chmod 600 '${prefs}'`);
-        }
-
-        // Pasang kembali session akun ke database Cookies yang baru.
-        if (!inject(acc)) {
-            throw new Error("Inject cookie setelah full reset gagal.");
-        }
-
-        console.log(`[${acc.username}] Full reset + izin + inject selesai.`);
-        return true;
-    } finally {
-        try { su(`am force-stop ${acc.package}`); } catch {}
         fs.rmSync(work, { recursive: true, force: true });
     }
 }
@@ -392,8 +289,9 @@ async function launch(acc, link, id) {
     acc.captcha = false;
 
     try {
-        // Setiap launch/rejoin dimulai dari data client yang benar-benar bersih.
-        await fullResetClient(acc);
+        // Force-stop hanya package milik akun ini, bukan seluruh aplikasi/client.
+        su(`am force-stop ${acc.package}`);
+        await sleep(3000);
         if (id !== run) return false;
 
         arrange(acc);
@@ -610,7 +508,6 @@ async function scan(accounts) {
 
                         while (
                             running &&
-                            fitur("press") &&
                             hilang < 1 &&
                             Date.now() - mulai < BATAS_TAHAN_MS
                         ) {
@@ -718,8 +615,8 @@ async function start() {
             if (e.status === 401) { console.log(`[WARN] Cookie ${acc.username} mati, dilewati.`); continue; }
         }
         if (id !== run) return;
-        // Inject dilakukan setelah pm clear di launch(), agar tidak terhapus lagi.
-        list.push(acc);
+        if (!acc.injected) { acc.injected = inject(acc); save({ ...load(), accounts: cfg.accounts }); }
+        if (acc.injected) list.push(acc);
     }
     list.forEach((acc, i) => Object.assign(acc, { slot: i, total: list.length }));
     active = list;
@@ -1070,7 +967,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:240px;overflow:auto;f
 #msg{position:fixed;left:16px;right:16px;bottom:16px;max-width:600px;margin:auto;padding:12px 16px;border-radius:12px;background:var(--text);color:var(--bg)}
 #msg:empty{display:none}
 </style>
-<div class="bar"><h1>Roblox Hub — Full Reset</h1><div><button class="primary" onclick="all('start')">Mulai semua</button> <button onclick="all('stop')">Stop semua</button></div></div>
+<div class="bar"><h1>Roblox Hub V2</h1><div><button class="primary" onclick="all('start')">Mulai semua</button> <button onclick="all('stop')">Stop semua</button></div></div>
 <div id="devs"></div>
 <p class="dim">Untuk menambah HP: jalankan skrip di HP itu, pilih "Masukkan link", lalu tempel link panel ini.</p>
 <section><div class="bar"><div><h2 id="title"></h2><span class="dim" id="info"></span></div>
@@ -1119,9 +1016,9 @@ const el = (tag, cls, text) => {
   return e;
 };
 const FITUR_UI = {
-  notif: ["Notifikasi", "ON: kirim alert ke Discord. OFF: hentikan semua notifikasi."],
-  press: ["Press otomatis", "ON: tahan tombol Press and hold. OFF: nonaktifkan auto-hold."],
-  rejoin: ["Rejoin otomatis", "ON: rejoin setelah 90 detik di luar game. OFF: jangan rejoin otomatis."]
+  notif: ["Notifikasi", "Kirim pesan ke Discord saat ada masalah"],
+  rejoin: ["Rejoin otomatis", "Buka ulang Roblox jika 90 detik di luar game"],
+  press: ["Auto press captcha", "Tahan tombol Press and hold otomatis"]
 };
 const warna = st => st === "In game" ? "ok" : st === "Perlu dicek" ? "bad" : st === "Berhenti" || st === "Menunggu" ? "" : "warn";
 function hapusHp() {
