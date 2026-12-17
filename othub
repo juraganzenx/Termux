@@ -189,6 +189,53 @@ function setStatus(acc, status) {
     acc.status = status;
 }
 
+// ---------- PEMANTAUAN RAM ----------
+const ramCache = { at: 0, value: null };
+const KB_TO_MB = 1024;
+
+function readRamStats(accounts) {
+    // Cache singkat supaya polling dashboard tidak membebani device.
+    if (ramCache.value && Date.now() - ramCache.at < 4000) {
+        return ramCache.value;
+    }
+
+    let totalKb = 0, availableKb = 0;
+    try {
+        const mem = su("cat /proc/meminfo");
+        totalKb = Number(mem.match(/^MemTotal:\s+(\d+)/m)?.[1] || 0);
+        availableKb = Number(mem.match(/^MemAvailable:\s+(\d+)/m)?.[1] || 0);
+    } catch (e) {
+        console.log("[WARN] Gagal membaca RAM device: " + e.message);
+    }
+
+    const clients = {};
+    for (const acc of accounts) {
+        let usedKb = null;
+        try {
+            const output = su(`dumpsys meminfo ${acc.package}`);
+            const totalLine = output.split(/\r?\n/).find(line => /^\s*TOTAL(?:\s+PSS)?\s*:/i.test(line));
+            const match = totalLine?.match(/TOTAL(?:\s+PSS)?\s*:\s*([\d,]+)/i)
+                || output.match(/^\s*TOTAL\s+([\d,]+)/mi);
+            if (match) usedKb = Number(match[1].replace(/,/g, ""));
+        } catch {
+            // Client belum berjalan / package belum punya proses.
+        }
+        clients[acc.userId] = {
+            usedMb: usedKb === null ? null : Math.round(usedKb / KB_TO_MB)
+        };
+    }
+
+    const result = {
+        totalMb: totalKb ? Math.round(totalKb / KB_TO_MB) : null,
+        availableMb: availableKb ? Math.round(availableKb / KB_TO_MB) : null,
+        usedMb: totalKb && availableKb ? Math.round((totalKb - availableKb) / KB_TO_MB) : null,
+        clients
+    };
+    ramCache.at = Date.now();
+    ramCache.value = result;
+    return result;
+}
+
 let publicLink = "";
 
 // Jalankan cloudflared dari sini, jadi cukup satu sesi Termux
@@ -825,14 +872,26 @@ async function action(name, body) {
 
 function state() {
     const cfg = load();
+    const ram = readRamStats(cfg.accounts);
     return {
         running,
         server: cfg.server?.type || "belum diisi",
         logs,
+        ram: {
+            totalMb: ram.totalMb,
+            usedMb: ram.usedMb,
+            availableMb: ram.availableMb
+        },
         accounts: cfg.accounts.map(c => {
             const a = active.find(x => x.userId === c.userId) || {};
-            return { id: c.userId, name: c.username, status: running ? a.status || "Menunggu" : "Berhenti", rejoins: a.rejoins || 0,
-                checked: a.checked ? Math.round((Date.now() - a.checked) / 1000) : null };
+            return {
+                id: c.userId,
+                name: c.username,
+                status: running ? a.status || "Menunggu" : "Berhenti",
+                rejoins: a.rejoins || 0,
+                ramMb: ram.clients[c.userId]?.usedMb ?? null,
+                checked: a.checked ? Math.round((Date.now() - a.checked) / 1000) : null
+            };
         })
     };
 }
@@ -953,10 +1012,16 @@ async function refresh() {
     $("title").textContent = devices[i].name;
     $("del").hidden = !selected;
     if (!d) { $("list").replaceChildren(); $("log").textContent = ""; throw 0; }
-    $("info").textContent = (d.running ? "Berjalan" : "Berhenti") + " | Server: " + d.server;
+    const fmtRam = mb => mb == null ? "Tidak tersedia" : mb.toLocaleString("id-ID") + " MB";
+    $("info").textContent = (d.running ? "Berjalan" : "Berhenti") + " | Server: " + d.server
+      + " | RAM device: " + fmtRam(d.ram?.usedMb) + " terpakai / "
+      + fmtRam(d.ram?.availableMb) + " tersedia / " + fmtRam(d.ram?.totalMb) + " total";
     $("list").replaceChildren(...d.accounts.map(a => {
       const row = el("div", "acc"), info = el("div", "");
-      info.append(el("b", "", a.name), el("br", ""), el("small", "", "Rejoin " + a.rejoins + (a.checked === null ? ", belum dicek" : ", dicek " + a.checked + " dtk lalu")));
+      info.append(el("b", "", a.name), el("br", ""), el("small", "",
+        "RAM client: " + (a.ramMb == null ? "Tidak tersedia" : a.ramMb.toLocaleString("id-ID") + " MB")
+        + " | Rejoin " + a.rejoins
+        + (a.checked === null ? ", belum dicek" : ", dicek " + a.checked + " dtk lalu")));
       const rejoin = el("button", "", "Rejoin");
       rejoin.disabled = !d.running;
       rejoin.onclick = () => send("rejoin", {userId: a.id});
