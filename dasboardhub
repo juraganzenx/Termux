@@ -296,7 +296,7 @@ async function setWebhook(value) {
 }
 
 // ---------- CEK LAYAR & AUTO PRESS CAPTCHA ----------
-const CAPTCHA_RE = /press\s+and\s+hold|confirm\s+you.?re\s+human/i;
+const CAPTCHA_RE = /press/i;
 let ocrWarned = false;
 
 // Mencari titik tengah teks target pada crop jendela akun, mengembalikan {x, y} layar penuh
