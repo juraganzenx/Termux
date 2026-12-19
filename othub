@@ -654,82 +654,181 @@ let run = 0;          // berubah setiap Mulai/Stop
 let running = false;
 let active = [];
 
+
 async function start() {
     const cfg = load();
     if (!cfg.accounts.length) throw new Error("Akun belum diisi.");
     if (!cfg.server) throw new Error("Place ID / link PS belum diisi.");
     if (!ready()) throw new Error("Root atau SQLite tidak tersedia.");
+
     const id = ++run;
     running = true;
     active = [];
 
     const list = [];
+
     for (const acc of cfg.accounts) {
-        try { await whoami(acc.cookie); }
-        catch (e) {
-            if (e.status === 401) { console.log(`[WARN] Cookie ${acc.username} mati, dilewati.`); continue; }
-        }
         if (id !== run) return;
-        if (!acc.injected) { acc.injected = inject(acc); save({ ...load(), accounts: cfg.accounts }); }
-        if (acc.injected) list.push(acc);
+
+        let cookieAktif = true;
+
+        try {
+            await whoami(acc.cookie);
+        } catch (e) {
+            if (e.status === 401) {
+                cookieAktif = false;
+                console.log(
+                    `[WARN] Cookie ${acc.username} mati.`
+                );
+            } else {
+                console.log(
+                    `[WARN] Verifikasi ${acc.username} gagal: ${e.message}`
+                );
+            }
+        }
+
+        if (id !== run) return;
+
+        // Cookie mati tetap boleh berjalan jika sebelumnya berhasil inject.
+        if (!cookieAktif) {
+            if (acc.injected === true) {
+                console.log(
+                    `[+] ${acc.username}: Inject sebelumnya berhasil. Tetap dijalankan.`
+                );
+                list.push(acc);
+            } else {
+                console.log(
+                    `[SKIP] ${acc.username}: Cookie mati dan belum berhasil inject.`
+                );
+            }
+            continue;
+        }
+
+        // Cookie aktif: inject jika belum pernah berhasil.
+        if (acc.injected !== true) {
+            acc.injected = inject(acc);
+            save({
+                ...load(),
+                accounts: cfg.accounts
+            });
+        }
+
+        if (acc.injected === true) {
+            list.push(acc);
+        } else {
+            console.log(
+                `[SKIP] ${acc.username}: Inject gagal.`
+            );
+        }
     }
-    list.forEach((acc, i) => Object.assign(acc, { slot: i, total: list.length }));
+
+    list.forEach((acc, i) =>
+        Object.assign(acc, {
+            slot: i,
+            total: list.length
+        })
+    );
+
     active = list;
-    if (!list.length) { running = false; return console.log("[!] Tidak ada akun yang bisa dijalankan."); }
+
+    if (!list.length) {
+        running = false;
+        return console.log(
+            "[!] Tidak ada akun yang berhasil inject."
+        );
+    }
+
+    console.log(
+        `[+] ${list.length} akun siap dijalankan.`
+    );
 
     for (const acc of list) {
         if (id !== run) return;
         await launch(acc, cfg.server.link, id);
     }
+
     if (id !== run) return;
+
     console.log("Monitoring berjalan, cek tiap 10 detik.");
     antiAfkLastAt = Date.now();
+
     while (id === run) {
         await sleep(CHECK_INTERVAL);
         await scan(list);
 
-        // Satu siklus untuk semua client setiap 5 menit.
-        if (fitur("antiAfk") && Date.now() - antiAfkLastAt >= ANTI_AFK_INTERVAL) {
+        if (
+            fitur("antiAfk") &&
+            Date.now() - antiAfkLastAt >= ANTI_AFK_INTERVAL
+        ) {
             antiAfkLastAt = Date.now();
+
             for (const acc of list) {
                 if (id !== run) return;
-                try { await doubleClickClient(acc); }
-                catch (e) { console.log(`[${acc.username}] Anti AFK gagal: ${e.message}`); }
+
+                try {
+                    await doubleClickClient(acc);
+                } catch (e) {
+                    console.log(
+                        `[${acc.username}] Anti AFK gagal: ${e.message}`
+                    );
+                }
             }
         }
 
         for (const acc of list) {
             if (id !== run) return;
+
             const status = await inGame(acc);
             if (status === null) continue;
+
             acc.checked = Date.now();
+
             if (acc.captcha) {
                 setStatus(acc, "Perlu dicek");
                 continue;
             }
+
             if (acc.wasInGame !== status) {
-                console.log(`[${acc.username}] ${status ? "Di dalam game" : "Keluar dari game, rejoin jika 50 detik belum kembali"}`);
+                console.log(
+                    `[${acc.username}] ${
+                        status
+                            ? "Di dalam game"
+                            : "Keluar dari game, rejoin jika 50 detik belum kembali"
+                    }`
+                );
+
                 acc.wasInGame = status;
             }
+
             if (status) {
                 setStatus(acc, "In game");
                 acc.offlineSince = null;
                 acc.needsCheck = false;
                 continue;
             }
+
             if (acc.needsCheck || acc.launching) continue;
+
             setStatus(acc, "Di luar game");
             acc.offlineSince ||= Date.now();
-            if (fitur("rejoin") && Date.now() - acc.offlineSince >= REJOIN_AFTER) {
-                // Set ulang timestamp sebelum await agar loop berikutnya tidak menumpuk.
+
+            if (
+                fitur("rejoin") &&
+                Date.now() - acc.offlineSince >= REJOIN_AFTER
+            ) {
                 acc.offlineSince = null;
                 acc.rejoins = (acc.rejoins || 0) + 1;
-                console.log(`[${acc.username}] ⏳ 50 detik di luar game. Rejoin akun ini...`);
+
+                console.log(
+                    `[${acc.username}] ⏳ 50 detik di luar game. Rejoin akun ini...`
+                );
+
                 await launch(acc, cfg.server.link, id);
             }
         }
     }
 }
+
 
 function stop() {
     run++;
