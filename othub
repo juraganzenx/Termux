@@ -547,6 +547,12 @@ async function scan(accounts) {
                     );
 
                     try {
+                        // Double click di titik Press sebelum mulai menahan.
+                        su(`input tap ${pos.x} ${pos.y}`);
+                        await sleep(160);
+                        su(`input tap ${pos.x} ${pos.y}`);
+                        await sleep(160);
+
                         sentuh("DOWN", pos);
 
                         const mulai = Date.now();
@@ -572,8 +578,11 @@ async function scan(accounts) {
                             hilang = cekUlang.foundPress ? 0 : hilang + 1;
                         }
                     } finally {
+                        // Variasikan waktu pelepasan: 0 sampai 2 detik.
+                        const jedaUp = Math.floor(Math.random() * 2001);
+                        await sleep(jedaUp);
                         sentuh("UP", pos);
-                        console.log(`[${acc.username}] Tahanan dilepas.`);
+                        console.log(`[${acc.username}] Tahanan dilepas (jeda UP ${jedaUp} ms).`);
                     }
 
                     // Verifikasi ulang setelah dilepas
