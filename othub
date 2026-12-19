@@ -778,16 +778,34 @@ async function addAccounts(text) {
     const changed = new Map();
 
     // Verifikasi seluruh cookie sebelum menyimpan
-    for (const [i, item] of parsed.entries()) {
-        let user;
+for (const [i, item] of parsed.entries()) {
+    let user;
 
-        try {
-            user = await whoami(item.cookie);
-        } catch (e) {
-            throw new Error(
-                `Cookie baris ${i + 1} (${item.username}) gagal diverifikasi.`
-            );
+    try {
+        user = await whoami(item.cookie);
+    } catch (e) {
+        console.log(
+            `[VERIFY ERROR] ${item.username}: HTTP ${e.status || "-"} | ${e.message}`
+        );
+
+        let alasan = "Gagal menghubungi Roblox.";
+
+        if (e.status === 401) {
+            alasan = "Cookie expired atau tidak valid.";
+        } else if (e.status === 403) {
+            alasan = "Permintaan ditolak Roblox.";
+        } else if (e.status === 429) {
+            alasan = "Terlalu banyak permintaan. Coba beberapa saat lagi.";
+        } else if (e.name === "TimeoutError" || e.name === "AbortError") {
+            alasan = "Koneksi ke Roblox timeout.";
         }
+
+        throw new Error(
+            `Verifikasi akun ${item.username} gagal: ${alasan}`
+        );
+    }
+
+    console.log(`[VERIFY OK] ${user.name} (${user.id})`);
 
         let acc = cfg.accounts.find(a => a.userId === user.id);
 
