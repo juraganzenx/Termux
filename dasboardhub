@@ -1214,6 +1214,35 @@ async function refresh() {
 refresh(); setInterval(refresh, 5000);
 </script>`;
 
+// ---------- DETEKSI IP PUBLIK ----------
+async function detectPublicIPv4() {
+    const checks = [
+        async () => {
+            const r = await fetch("https://api.ipify.org?format=json", { signal: AbortSignal.timeout(5000) });
+            if (!r.ok) throw new Error("ipify HTTP " + r.status);
+            return (await r.json()).ip;
+        },
+        async () => {
+            const r = await fetch("https://ipv4.icanhazip.com/", { signal: AbortSignal.timeout(5000) });
+            if (!r.ok) throw new Error("icanhazip HTTP " + r.status);
+            return (await r.text()).trim();
+        },
+        async () => {
+            const r = await fetch("https://checkip.amazonaws.com/", { signal: AbortSignal.timeout(5000) });
+            if (!r.ok) throw new Error("AWS checkip HTTP " + r.status);
+            return (await r.text()).trim();
+        }
+    ];
+    for (const check of checks) {
+        try {
+            const ip = String(await check()).trim();
+            const parts = ip.split(".");
+            if (parts.length === 4 && parts.every(v => /^\d{1,3}$/.test(v) && Number(v) >= 0 && Number(v) <= 255)) return ip;
+        } catch {}
+    }
+    return null;
+}
+
 // ---------- SERVER ----------
 const cfg = load();
 cfg.webKey ||= require("crypto").randomBytes(12).toString("hex");
@@ -1265,17 +1294,27 @@ createServer(async (req, res) => {
         reply(400, { message: e.message });
     }
 }).on("error", e => { print("[!] Panel gagal: " + e.message); process.exit(1); })
-  .listen(PORT, HOST, () => {
+  .listen(PORT, HOST, async () => {
       const scheme = tlsEnabled ? "https" : "http";
       print(`[SERVER] Listen: ${HOST}:${PORT}`);
       print(`[SERVER] Local panel: ${scheme}://127.0.0.1:${PORT}/?key=${key}`);
-      print(`[SERVER] Public URL template: ${scheme}://<IP-PUBLIK-REDFINGER>:${PORT}/?key=${key}`);
       if (process.env.ENABLE_CLOUDFLARE_TUNNEL === "1") {
           print("[SERVER] Cloudflare Tunnel diaktifkan melalui ENV.");
           tunnel(key);
       } else {
           print("[SERVER] Cloudflare Tunnel: OFF (direct-bind mode)");
-          print("[SERVER] Jika URL publik tidak bisa diakses, cek dukungan inbound port/public IP Redfinger.");
+          print("[SERVER] Mendeteksi IP publik... ");
+          const publicIp = await detectPublicIPv4();
+          print("\n========== LINK DASHBOARD ==========");
+          if (publicIp) {
+              print(`[SERVER] Public IP terdeteksi: ${publicIp}`);
+              print(`[SERVER] COPY LINK INI: ${scheme}://${publicIp}:${PORT}/?key=${key}`);
+              print("[SERVER] Catatan: IP terdeteksi bisa saja IP NAT/egress; link hanya dapat dibuka jika Redfinger mengizinkan inbound port.");
+          } else {
+              print("[SERVER] IP publik tidak berhasil dideteksi.");
+              print(`[SERVER] Link lokal: ${scheme}://127.0.0.1:${PORT}/?key=${key}`);
+          }
+          print("====================================\n");
       }
   });
 }
