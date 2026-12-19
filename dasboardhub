@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// ROBLOX HUB V4 1806 + AUTO PRESS CAPTCHA - panel web (diatur dari PC) (Termux + root, Node 18+)
+// ROBLOX HUB V4 1806 + AUTO PRESS CAPTCHaA - panel web (diatur dari PC) (Termux + root, Node 18+)
+// BUILD: REDFINGER-DIRECT-AUTO-IP-20261219
 
 const fs = require("fs");
 const path = require("path");
@@ -1321,6 +1322,7 @@ createServer(async (req, res) => {
 
 // ---------- PILIH MODE ----------
 async function mulai() {
+    console.log("[BUILD] REDFINGER-DIRECT-AUTO-IP-20261219");
     const rl = require("readline").createInterface({ input: process.stdin });
     const lines = rl[Symbol.asyncIterator]();
     const tanya = async q => {
