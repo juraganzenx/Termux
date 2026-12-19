@@ -12,6 +12,7 @@ const CONFIG = path.join(BASE, "config.json");
 const PACKAGES = [..."uvwxyzsrqp"].map(c => "com.roblox.clien" + c);
 
 const CHECK_INTERVAL = 10000;  // jeda cek status
+const ANTI_AFK_INTERVAL = 5 * 60 * 1000; // double click tiap 5 menit
 const REJOIN_AFTER = 50000;    // rejoin jika di luar game selama 50 detik
 const JOIN_TIMEOUT = 50000;   // batas tunggu masuk game
 const BATAS_TAHAN_MS = 20000;  // pengaman: lepas tahanan setelah 30 detik
@@ -21,8 +22,11 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 const bersih = teks => teks.replace(/[^A-Za-z0-9]/g, "").toLowerCase();
 
 // Toggle fitur (disimpan di config.features, default semua aktif)
-const FITUR = { notif: "Notifikasi", rejoin: "Rejoin otomatis", press: "Auto press captcha" };
-const fitur = nama => load().features?.[nama] !== false;
+const FITUR = { notif: "Notifikasi", rejoin: "Rejoin otomatis", press: "Auto press captcha", antiAfk: "Anti AFK" };
+const fitur = nama => {
+    const cfg = load();
+    return nama === "antiAfk" ? cfg.features?.[nama] === true : cfg.features?.[nama] !== false;
+};
 
 // ---------- CONFIG ----------
 function load() {
@@ -184,6 +188,25 @@ function arrange(acc) {
     } finally {
         if (work) fs.rmSync(work, { recursive: true, force: true });
     }
+}
+
+// ---------- ANTI AFK ----------
+// Double tap titik tengah setiap jendela client yang sedang berada di dalam game.
+let antiAfkLastAt = Date.now();
+async function doubleClickClient(acc) {
+    if (!running || acc.launching || acc.captcha || !acc.wasInGame) return false;
+    const [w, h] = screenSize();
+    const cols = Math.ceil(Math.sqrt(acc.total));
+    const rows = Math.ceil(acc.total / cols);
+    const cw = Math.floor(w / cols);
+    const ch = Math.floor(h / rows);
+    const x = (acc.slot % cols) * cw + Math.floor(cw / 2);
+    const y = Math.floor(acc.slot / cols) * ch + Math.floor(ch / 2);
+    su(`input tap ${x} ${y}`);
+    await sleep(180);
+    su(`input tap ${x} ${y}`);
+    console.log(`[${acc.username}] Anti AFK: double click dikirim.`);
+    return true;
 }
 
 const PORT = Number(process.env.PORT) || 3000;
@@ -651,9 +674,21 @@ async function start() {
     }
     if (id !== run) return;
     console.log("Monitoring berjalan, cek tiap 10 detik.");
+    antiAfkLastAt = Date.now();
     while (id === run) {
         await sleep(CHECK_INTERVAL);
         await scan(list);
+
+        // Satu siklus untuk semua client setiap 5 menit.
+        if (fitur("antiAfk") && Date.now() - antiAfkLastAt >= ANTI_AFK_INTERVAL) {
+            antiAfkLastAt = Date.now();
+            for (const acc of list) {
+                if (id !== run) return;
+                try { await doubleClickClient(acc); }
+                catch (e) { console.log(`[${acc.username}] Anti AFK gagal: ${e.message}`); }
+            }
+        }
+
         for (const acc of list) {
             if (id !== run) return;
             const status = await inGame(acc);
@@ -931,7 +966,9 @@ function state() {
     return {
         running,
         server: cfg.server?.type || "belum diisi",
-        features: Object.fromEntries(Object.keys(FITUR).map(k => [k, cfg.features?.[k] !== false])),
+        features: Object.fromEntries(Object.keys(FITUR).map(k => [
+            k, k === "antiAfk" ? cfg.features?.[k] === true : cfg.features?.[k] !== false
+        ])),
         logs,
         ram: {
             totalMb: ram.totalMb,
@@ -1041,7 +1078,8 @@ const el = (tag, cls, text) => {
 const FITUR_UI = {
   notif: ["Notifikasi", "Kirim pesan ke Discord saat ada masalah"],
   rejoin: ["Rejoin otomatis", "Buka ulang Roblox jika 50 detik di luar game"],
-  press: ["Auto press captcha", "Tahan tombol Press and hold otomatis"]
+  press: ["Auto press captcha", "Tahan tombol Press and hold otomatis"],
+  antiAfk: ["Anti AFK", "Double click setiap client tiap 5 menit"]
 };
 const warna = st => st === "In game" ? "ok" : st === "Perlu dicek" ? "bad" : st === "Berhenti" || st === "Menunggu" ? "" : "warn";
 function hapusHp() {
