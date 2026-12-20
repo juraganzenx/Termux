@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// ROBLOX HUB - SCRIPT ADMIN (panel web + user + server, Termux, Node 18+)
+// ROBLOX HUB - SCRIPT ADMINa (panel web + user + server, Termux, Node 18+)
 // Tidak menjalankan Roblox sendiri. Admin mengatur user, server, dan memantau semua HP user.
 
 const fs = require("fs");
@@ -498,7 +498,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:240px;overflow:auto;f
 
 <div data-tab="server">
 <details open><summary>Fitur (berlaku untuk semua HP user)</summary><div id="fitur"></div></details>
-<details open><summary>Server dan notif Discord</summary>
+<details open class="adm"><summary>Server dan notif Discord</summary>
 <p class="dim" id="srv"></p>
 <input id="value" placeholder="Place ID, link game, atau link private server"><button onclick="send('server',{value:$('value').value},'')">Simpan server</button>
 <p class="dim" id="hooksts"></p>
@@ -540,10 +540,10 @@ let tabAktif = "perangkat";
 function tab(t) { tabAktif = t; terapkanTab(); }
 function terapkanTab() {
   const admin = me && me.role === "admin";
-  // user biasa selalu melihat HP dan log miliknya, tanpa tab
+  // user biasa selalu melihat HP, fitur, dan log, tanpa tab
   for (const e of document.querySelectorAll("[data-tab]")) {
     const t = e.dataset.tab;
-    e.classList.toggle("tabhide", admin ? t !== tabAktif : (t !== "perangkat" && t !== "log"));
+    e.classList.toggle("tabhide", admin ? t !== tabAktif : (t !== "perangkat" && t !== "server" && t !== "log"));
   }
   for (const b of document.querySelectorAll("#tabs button")) b.classList.toggle("on", b.dataset.t === tabAktif);
 }
@@ -677,8 +677,8 @@ async function refresh() {
     devices = await call("/api/devices");
     if (admin) {
       call("/api/users").then(d => renderUsers(d.users)).catch(() => {});
-      call("/api/settings").then(renderSettings).catch(() => {});
     }
+    call("/api/settings").then(renderSettings).catch(() => {});
     if (!devices.some(v => v.id === selected)) selected = devices[0] ? devices[0].id : "";
     const states = await Promise.all(devices.map(v => call(path(v.id, "state")).catch(e => { if (e.auth) throw e; return null; })));
     $("devs").replaceChildren(...devices.map((v, i) => {
@@ -818,12 +818,12 @@ require("http").createServer(async (req, res) => {
             return reply(200, { message: "HP dihapus dari daftar." });
         }
         if (nama === "settings") {
-            if (!admin) return reply(403, { message: "Hanya admin." });
             const st = settingsHub();
             return reply(200, { server: st.server?.type || "belum diisi", features: st.features, webhook: !!load().webhook });
         }
         if (["server", "webhook", "fitur"].includes(nama)) {
-            if (!admin) return reply(403, { message: "Hanya admin yang bisa melakukan ini." });
+            // fitur boleh diubah semua user yang login; server dan webhook tetap khusus admin
+            if (nama !== "fitur" && !admin) return reply(403, { message: "Hanya admin yang bisa melakukan ini." });
             return reply(200, { message: await aksiHub(nama, body) });
         }
         if (["users", "user-add", "user-remove", "user-password", "password"].includes(nama)) {
