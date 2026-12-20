@@ -598,7 +598,7 @@ let active = [];
 async function start() {
     const cfg = load();
     if (!cfg.accounts.length) throw new Error("Akun belum diisi.");
-    if (!cfg.server) throw new Error("Admin belum mengatur server.");
+    if (!cfg.server) throw new Error("Server belum diatur. Isi Place ID atau link private server di panel (login dengan akun kamu).");
     if (!ready()) throw new Error("Root atau SQLite tidak tersedia.");
     const id = ++run;
     running = true;
@@ -784,7 +784,7 @@ async function rejoinManual(userId) {
     const acc = active.find(a => String(a.userId) === String(userId));
     if (!acc) throw new Error("Akun tidak ditemukan atau belum aktif.");
     const cfg = load();
-    if (!cfg.server?.link) throw new Error("Admin belum mengatur server.");
+    if (!cfg.server?.link) throw new Error("Server belum diatur. Isi Place ID atau link private server di panel (login dengan akun kamu).");
 
     if (acc.launching) throw new Error(`${acc.username} sedang dalam proses launch/rejoin.`);
     acc.needsCheck = false;
