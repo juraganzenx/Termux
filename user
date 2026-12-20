@@ -72,7 +72,6 @@ async function api(url, cookie, body) {
 const whoami = cookie => api("https://users.roblox.com/v1/users/authenticated", cookie);
 
 async function inGame(acc) {
-    if (acc.manual) return inGameManual(acc);
     try {
         const data = await api("https://presence.roblox.com/v1/presence/users",
             acc.cookie, { userIds: [acc.userId] });
@@ -82,50 +81,6 @@ async function inGame(acc) {
         console.log(`[${acc.username}] Gagal cek status: ${e.message}`);
         return null;
     }
-}
-
-// ---------- AKUN MANUAL (tanpa cookie, hanya username) ----------
-// Akun dibuat dengan login manual di aplikasi Roblox clone. Tidak butuh cookie.
-// Status dibaca dari API presence Roblox memakai userId, bukan dari proses aplikasi,
-// jadi layar login atau menu utama tidak dianggap "di dalam game".
-// Jika API menolak (butuh login) atau gagal, hasilnya null = tidak diketahui, tidak pernah dianggap in game.
-let presenceWarnAt = 0;
-async function inGameManual(acc) {
-    try {
-        const res = await fetch("https://presence.roblox.com/v1/presence/users", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ userIds: [acc.userId] }),
-            signal: AbortSignal.timeout(10000)
-        });
-        if (!res.ok) {
-            if (Date.now() - presenceWarnAt > 60000) {
-                presenceWarnAt = Date.now();
-                console.log(`[${acc.username}] API presence Roblox menjawab HTTP ${res.status}` +
-                    (res.status === 401 || res.status === 403 ? " (butuh login), status akun manual tidak bisa dicek." : "."));
-            }
-            return null;
-        }
-        const p = (await res.json()).userPresences?.[0];
-        return p ? p.userPresenceType === 2 : null;
-    } catch (e) {
-        console.log(`[${acc.username}] Gagal cek status: ${e.message}`);
-        return null;
-    }
-}
-
-// Cari userId dari username lewat API publik (tanpa login).
-async function cariUser(username) {
-    const res = await fetch("https://users.roblox.com/v1/usernames/users", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ usernames: [username], excludeBannedUsers: true }),
-        signal: AbortSignal.timeout(10000)
-    });
-    if (!res.ok) throw new Error("HTTP " + res.status);
-    const u = (await res.json()).data?.[0];
-    if (!u) throw new Error(`Username ${username} tidak ditemukan.`);
-    return { id: u.id, name: u.name };
 }
 
 // ---------- ROOT & TOUCH ----------
@@ -713,7 +668,7 @@ async function start() {
 
     const list = [];
     for (const acc of cfg.accounts) {
-        try { if (!acc.manual) await whoami(acc.cookie); }
+        try { await whoami(acc.cookie); }
         catch (e) {
             if (e.status === 401) { console.log(`[WARN] Cookie ${acc.username} mati, dilewati.`); continue; }
         }
@@ -809,8 +764,6 @@ async function addAccounts(text) {
     if (!lines.length) throw new Error("Paste data akun dulu.");
 
     const parsed = lines.map((line, i) => {
-        // Hanya username (tanpa titik dua) = akun manual, login dilakukan sendiri di aplikasi
-        if (/^[A-Za-z0-9_]{3,20}$/.test(line)) return { username: line, manual: true };
         const first = line.indexOf(":");
         const second = line.indexOf(":", first + 1);
 
@@ -837,24 +790,8 @@ async function addAccounts(text) {
     const changed = new Map();
 
     // Verifikasi seluruh cookie sebelum menyimpan
-    let manualCount = 0;
     for (const [i, item] of parsed.entries()) {
         let user;
-
-        if (item.manual) {
-            try { user = await cariUser(item.username); }
-            catch (e) { throw new Error(`Baris ${i + 1} (${item.username}): ${e.message}`); }
-            let acc = cfg.accounts.find(a => a.userId === user.id);
-            if (acc) {
-                if (acc.manual) manualCount++;   // sudah ada: akun cookie tidak diubah
-                continue;
-            }
-            const pkg = PACKAGES.find(p => !cfg.accounts.some(a => a.package === p));
-            if (!pkg) throw new Error("Semua package sudah terpakai.");
-            cfg.accounts.push({ package: pkg, username: user.name, userId: user.id, manual: true, injected: true });
-            manualCount++;
-            continue;
-        }
 
         try {
             user = await whoami(item.cookie);
@@ -883,7 +820,6 @@ async function addAccounts(text) {
             username: user.name,
             userId: user.id,
             cookie: item.cookie,
-            manual: false,
             injected: false
         });
 
@@ -903,8 +839,7 @@ async function addAccounts(text) {
 
     save(cfg);
 
-    return `${changed.size + manualCount} akun berhasil diproses.` +
-        (manualCount ? ` (${manualCount} akun manual: login sendiri di aplikasi Roblox slot-nya)` : "");
+    return `${changed.size} akun berhasil diproses.`;
 }
 
 
