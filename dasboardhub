@@ -1,6 +1,5 @@
 #!/usr/bin/env node
-// ROBLOX HUB V4 1806 + AUTO PRESS CAPTCHaA - panel web (diatur dari PC) (Termux + root, Node 18+)
-// BUILD: REDFINGER-DIRECT-AUTO-IP-20261219
+// ROBLOX HUB V4 1806 + AUTO PRaESS CAPTCHA + NGROK - panel web (diatur dari PC) (Termux + root, Node 18+)
 
 const fs = require("fs");
 const path = require("path");
@@ -211,15 +210,6 @@ async function doubleClickClient(acc) {
 }
 
 const PORT = Number(process.env.PORT) || 3000;
-// Redfinger server: bind ke semua interface agar bisa menerima koneksi masuk,
-// jika jaringan/provider Redfinger memang menyediakan public ingress/port mapping.
-const HOST = process.env.HOST || "0.0.0.0";
-const TLS_CERT = process.env.TLS_CERT || "";
-const TLS_KEY = process.env.TLS_KEY || "";
-if (!!TLS_CERT !== !!TLS_KEY) {
-    console.error("[!] TLS_CERT dan TLS_KEY harus diisi berpasangan.");
-    process.exit(1);
-}
 
 function setStatus(acc, status) {
     if (acc.status !== status) acc.since = Date.now();
@@ -275,22 +265,73 @@ function readRamStats(accounts) {
 
 let publicLink = "";
 
-// Jalankan cloudflared dari sini, jadi cukup satu sesi Termux
+// Jalankan ngrok melalui Debian Proot. Othub tetap berjalan di Termux;
+// ngrok di Debian meneruskan localhost:${PORT} melalui jaringan loopback yang sama.
 function tunnel(key) {
-    const child = spawn("cloudflared",
-        ["tunnel", "--url", `http://127.0.0.1:${PORT}`], { stdio: ["ignore", "ignore", "pipe"] });
-    process.on("exit", () => child.kill());
-    child.on("error", () => console.log("[WARN] Link PC tidak aktif. Jalankan: pkg install cloudflared"));
-    child.stderr.on("data", data => {
-        if (String(data).includes("status 429")) {
-            console.log("[WARN] Link PC ditolak (429, terlalu sering). Coba lagi nanti.");
+    const child = spawn("proot-distro", [
+        "login", "debian", "--", "/usr/local/bin/ngrok", "http", String(PORT)
+    ], { stdio: ["ignore", "pipe", "pipe"] });
+
+    let announced = false;
+    let checking = false;
+    const announceTimer = setInterval(async () => {
+        if (announced || checking) return;
+        checking = true;
+        try {
+            // Ambil URL dari local ngrok agent API, bukan parsing teks log.
+            const response = await fetch("http://127.0.0.1:4040/api/tunnels", {
+                signal: AbortSignal.timeout(2500)
+            });
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+            const data = await response.json();
+            const tunnelInfo = (data.tunnels || []).find(item =>
+                typeof item.public_url === "string" && item.public_url.startsWith("https://")
+            );
+            if (tunnelInfo) {
+                const url = new URL(tunnelInfo.public_url);
+                publicLink = `${url.origin}/?key=${encodeURIComponent(key)}`;
+                announced = true;
+                console.log(`\nLink PC (ngrok): ${publicLink}\n`);
+                clearInterval(announceTimer);
+            }
+        } catch {
+            // Agent API belum siap; coba lagi pada interval berikutnya.
+        } finally {
+            checking = false;
         }
-        const url = String(data).match(/https:\/\/(?!api\.)[a-z0-9-]+\.trycloudflare\.com/)?.[0];
-        if (url && !publicLink) {
-            publicLink = `${url}/?key=${key}`;
-            console.log(`\nLink PC: ${publicLink}\n`);
-        }
+    }, 1000);
+
+    const stopTimer = () => clearInterval(announceTimer);
+    process.once("exit", () => { stopTimer(); if (!child.killed) child.kill(); });
+    child.on("error", err => {
+        stopTimer();
+        console.log(`[WARN] Ngrok gagal dijalankan melalui Debian: ${err.message}`);
+        console.log("[INFO] Pastikan Debian terpasang dan /usr/local/bin/ngrok tersedia.");
     });
+    child.on("exit", (code, signal) => {
+        stopTimer();
+        if (!announced) console.log(`[WARN] Proses ngrok berhenti (code=${code}, signal=${signal || "-"}).`);
+        else console.log("[WARN] Tunnel ngrok terhenti.");
+        publicLink = "";
+    });
+    child.stdout.on("data", data => {
+        const text = String(data).trim();
+        if (text) console.log(`[ngrok] ${text}`);
+    });
+    child.stderr.on("data", data => {
+        const text = String(data).trim();
+        if (text) console.log(`[ngrok] ${text}`);
+    });
+}
+
+function isAllowedHubUrl(url) {
+    if (url.protocol !== "https:") return url.hostname === "127.0.0.1";
+    const host = url.hostname.toLowerCase();
+    // Tetap izinkan link Cloudflare lama saat migrasi, selain domain ngrok.
+    return host.endsWith(".trycloudflare.com") ||
+        host.endsWith(".ngrok-free.app") ||
+        host.endsWith(".ngrok-free.dev") ||
+        host.endsWith(".ngrok.app");
 }
 
 function parseServerLink(text) {
@@ -557,12 +598,6 @@ async function scan(accounts) {
                     );
 
                     try {
-                        // Double click di titik Press sebelum mulai menahan.
-                        su(`input tap ${pos.x} ${pos.y}`);
-                        await sleep(160);
-                        su(`input tap ${pos.x} ${pos.y}`);
-                        await sleep(160);
-
                         sentuh("DOWN", pos);
 
                         const mulai = Date.now();
@@ -588,11 +623,8 @@ async function scan(accounts) {
                             hilang = cekUlang.foundPress ? 0 : hilang + 1;
                         }
                     } finally {
-                        // Variasikan waktu pelepasan: 0 sampai 2 detik.
-                        const jedaUp = Math.floor(Math.random() * 2001);
-                        await sleep(jedaUp);
                         sentuh("UP", pos);
-                        console.log(`[${acc.username}] Tahanan dilepas (jeda UP ${jedaUp} ms).`);
+                        console.log(`[${acc.username}] Tahanan dilepas.`);
                     }
 
                     // Verifikasi ulang setelah dilepas
@@ -902,7 +934,6 @@ function perintah(a, cmd, body) {
 async function gabung(url, key, id, name) {
     let results = [], tersambung = null;
     console.log(`Menyambung sebagai "${name}"... (Ctrl+C untuk keluar)`);
-    console.log(`[PLAYER STATUS] Device ID untuk LocalScript: ${id}`);
     while (true) {
         const kirim = results.splice(0);
         try {
@@ -1003,36 +1034,10 @@ function state() {
                 status: running ? a.status || "Menunggu" : "Berhenti",
                 rejoins: a.rejoins || 0,
                 ramMb: ram.clients[c.userId]?.usedMb ?? null,
-                checked: a.checked ? Math.round((Date.now() - a.checked) / 1000) : null,
-                gems: playerStats.get(`:${c.userId}`)?.gems ?? null,
-                playerLevel: playerStats.get(`:${c.userId}`)?.playerLevel ?? null,
-                statsUpdated: playerStats.get(`:${c.userId}`)?.updatedAt ?? null
+                checked: a.checked ? Math.round((Date.now() - a.checked) / 1000) : null
             };
         })
     };
-}
-
-// ---------- DATA GEMS & PLAYER LEVEL DARI ROBLOX ----------
-// Key: deviceId:userId. Data hanya disimpan di memori selama Hub berjalan.
-const playerStats = new Map();
-function terimaPlayerStatus(body) {
-    const deviceId = String(body.deviceId || "");
-    const userId = String(body.userId || "");
-    const gems = Number(body.gems);
-    const level = Number(body.level);
-    if (deviceId && !/^\w{1,40}$/.test(deviceId)) throw new Error("Device ID tidak valid.");
-    if (!/^\d{1,20}$/.test(userId)) throw new Error("User ID tidak valid.");
-    if (!Number.isFinite(gems) || gems < 0 || !Number.isFinite(level) || level < 0) throw new Error("Gems atau Level tidak valid.");
-    if (deviceId && !online(agents.get(deviceId))) throw new Error("Device belum tersambung ke Hub utama.");
-    playerStats.set(`${deviceId}:${userId}`, { gems: Math.floor(gems), playerLevel: Math.floor(level), updatedAt: Date.now() });
-    return { message: "Player status diterima." };
-}
-function tambahPlayerStats(data, deviceId = "") {
-    if (!data || !Array.isArray(data.accounts)) return data;
-    return { ...data, accounts: data.accounts.map(a => {
-        const v = playerStats.get(`${deviceId}:${a.id}`);
-        return { ...a, gems: v?.gems ?? null, playerLevel: v?.playerLevel ?? null, statsUpdated: v?.updatedAt ?? null };
-    }) };
 }
 
 // ---------- HALAMAN ----------
@@ -1173,8 +1178,6 @@ async function refresh() {
       info.append(el("b", "", a.name), el("br", ""), el("small", "",
         "RAM client: " + (a.ramMb == null ? "Tidak tersedia" : a.ramMb.toLocaleString("id-ID") + " MB")
         + " | Rejoin " + a.rejoins
-        + " | Gems: " + (a.gems == null ? "menunggu data" : a.gems.toLocaleString("id-ID"))
-        + " | Player Level: " + (a.playerLevel == null ? "menunggu data" : a.playerLevel)
         + (a.checked === null ? ", belum dicek" : ", dicek " + a.checked + " dtk lalu")));
       const rejoin = el("button", "", "Rejoin");
       rejoin.disabled = !d.running;
@@ -1215,35 +1218,6 @@ async function refresh() {
 refresh(); setInterval(refresh, 5000);
 </script>`;
 
-// ---------- DETEKSI IP PUBLIK ----------
-async function detectPublicIPv4() {
-    const checks = [
-        async () => {
-            const r = await fetch("https://api.ipify.org?format=json", { signal: AbortSignal.timeout(5000) });
-            if (!r.ok) throw new Error("ipify HTTP " + r.status);
-            return (await r.json()).ip;
-        },
-        async () => {
-            const r = await fetch("https://ipv4.icanhazip.com/", { signal: AbortSignal.timeout(5000) });
-            if (!r.ok) throw new Error("icanhazip HTTP " + r.status);
-            return (await r.text()).trim();
-        },
-        async () => {
-            const r = await fetch("https://checkip.amazonaws.com/", { signal: AbortSignal.timeout(5000) });
-            if (!r.ok) throw new Error("AWS checkip HTTP " + r.status);
-            return (await r.text()).trim();
-        }
-    ];
-    for (const check of checks) {
-        try {
-            const ip = String(await check()).trim();
-            const parts = ip.split(".");
-            if (parts.length === 4 && parts.every(v => /^\d{1,3}$/.test(v) && Number(v) >= 0 && Number(v) <= 255)) return ip;
-        } catch {}
-    }
-    return null;
-}
-
 // ---------- SERVER ----------
 const cfg = load();
 cfg.webKey ||= require("crypto").randomBytes(12).toString("hex");
@@ -1251,12 +1225,7 @@ save(cfg);
 const key = cfg.webKey;
 
 function utama() {
-const tlsEnabled = Boolean(TLS_CERT && TLS_KEY);
-const https = require("https");
-const createServer = tlsEnabled
-    ? https.createServer.bind(https, { cert: fs.readFileSync(TLS_CERT), key: fs.readFileSync(TLS_KEY) })
-    : require("http").createServer;
-createServer(async (req, res) => {
+require("http").createServer(async (req, res) => {
     const url = new URL(req.url, "http://x");
     const reply = (code, data) => {
         res.writeHead(code, { "Content-Type": "application/json", "Cache-Control": "no-store" });
@@ -1278,7 +1247,7 @@ createServer(async (req, res) => {
         if (id && !dev) throw new Error("HP tidak ditemukan.");
         if (cmd === "state") {
             if (!online(dev)) throw new Error("Offline");
-            return reply(200, tambahPlayerStats(dev.state, id));
+            return reply(200, dev.state);
         }
         if (url.pathname === "/api/state") return reply(200, state());
         let raw = "";
@@ -1288,41 +1257,20 @@ createServer(async (req, res) => {
         }
         const body = JSON.parse(raw || "{}");
         if (url.pathname === "/api/agent") return reply(200, lapor(body));
-        if (url.pathname === "/api/player-status" && req.method === "POST") return reply(200, terimaPlayerStatus(body));
         if (dev) return reply(200, await perintah(dev, cmd, body));
         reply(200, { message: await action(url.pathname.slice(5), body) });
     } catch (e) {
         reply(400, { message: e.message });
     }
 }).on("error", e => { print("[!] Panel gagal: " + e.message); process.exit(1); })
-  .listen(PORT, HOST, async () => {
-      const scheme = tlsEnabled ? "https" : "http";
-      print(`[SERVER] Listen: ${HOST}:${PORT}`);
-      print(`[SERVER] Local panel: ${scheme}://127.0.0.1:${PORT}/?key=${key}`);
-      if (process.env.ENABLE_CLOUDFLARE_TUNNEL === "1") {
-          print("[SERVER] Cloudflare Tunnel diaktifkan melalui ENV.");
-          tunnel(key);
-      } else {
-          print("[SERVER] Cloudflare Tunnel: OFF (direct-bind mode)");
-          print("[SERVER] Mendeteksi IP publik... ");
-          const publicIp = await detectPublicIPv4();
-          print("\n========== LINK DASHBOARD ==========");
-          if (publicIp) {
-              print(`[SERVER] Public IP terdeteksi: ${publicIp}`);
-              print(`[SERVER] COPY LINK INI: ${scheme}://${publicIp}:${PORT}/?key=${key}`);
-              print("[SERVER] Catatan: IP terdeteksi bisa saja IP NAT/egress; link hanya dapat dibuka jika Redfinger mengizinkan inbound port.");
-          } else {
-              print("[SERVER] IP publik tidak berhasil dideteksi.");
-              print(`[SERVER] Link lokal: ${scheme}://127.0.0.1:${PORT}/?key=${key}`);
-          }
-          print("====================================\n");
-      }
+  .listen(PORT, "127.0.0.1", () => {
+      print(`Panel: http://localhost:${PORT}/?key=${key}`);
+      tunnel(key);
   });
 }
 
 // ---------- PILIH MODE ----------
 async function mulai() {
-    console.log("[BUILD] REDFINGER-DIRECT-AUTO-IP-20261219");
     const rl = require("readline").createInterface({ input: process.stdin });
     const lines = rl[Symbol.asyncIterator]();
     const tanya = async q => {
@@ -1343,9 +1291,7 @@ async function mulai() {
         const teks = await tanya(`Tempel link HP utama${data.hub ? " [Enter = link terakhir]" : ""}: `) || data.hub || "";
         try {
             url = new URL(teks);
-            const protokolAman = url.protocol === "http:" || url.protocol === "https:";
-            const hostValid = !!url.hostname && !url.username && !url.password;
-            if (protokolAman && hostValid) k = url.searchParams.get("key");
+            if (isAllowedHubUrl(url)) k = url.searchParams.get("key");
         } catch {}
         if (!/^\w+$/.test(k || "")) { k = null; console.log("Link tidak valid. Salin lengkap sampai ?key=..."); }
     }
