@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// ROBLOX HUB V5 (login admin/user) - basis V4 1806 + AUTO PRESS CAPTCHA + NGROK - panel web (diatur dari PC) (Termux + root, Node 18+)
+// ROBLOX HUB V5 (login admin/user) - basis V4 1806 + AUTO PRaESS CAPTCHA + NGROK - panel web (diatur dari PC) (Termux + root, Node 18+)
 
 const fs = require("fs");
 const path = require("path");
@@ -1593,21 +1593,28 @@ require("http").createServer(async (req, res) => {
   });
 }
 
-// ---------- PILIH MODE ----------
-// Admin pertama dibuat lewat terminal HP utama, bukan lewat web, supaya tidak ada pendaftaran terbuka.
-async function aturAdmin(tanya, paksa) {
-    const ada = (load().users || []).some(u => u.role === "admin");
-    if (ada && !paksa) return;
-    console.log(ada ? "Atur admin: isi username admin yang ada untuk reset password, atau nama baru." : "Belum ada admin. Buat akun admin pertama.");
-    while (true) {
-        const nama = await tanya("Username admin: ");
-        const pw = await tanya("Password admin (min 6 karakter): ");
-        try { setAdmin(nama, pw); console.log("[+] Admin tersimpan: " + nama); return; }
-        catch (e) { console.log("[!] " + e.message); }
-    }
+// ---------- MULAI ----------
+// Tanpa menu: skrip langsung jalan sebagai HP utama dan menampilkan link.
+//   node hub.js            -> HP utama (panel + link)
+//   node hub.js join       -> HP tambahan (minta link HP utama)
+//   node hub.js reset [nama] -> buat password admin baru lalu keluar
+// Admin pertama dibuat otomatis dengan password acak yang tampil di console.
+function siapkanAdmin(paksa, namaDipilih) {
+    const admins = (load().users || []).filter(u => u.role === "admin");
+    if (admins.length && !paksa) return;
+    const nama = namaDipilih || admins[0]?.username || "admin";
+    const pw = crypto.randomBytes(6).toString("base64url");
+    setAdmin(nama, pw);
+    // print (bukan console.log) supaya password tidak masuk ke log panel
+    print("\n=====================================");
+    print(paksa ? " PASSWORD ADMIN BARU" : " AKUN ADMIN DIBUAT");
+    print(" Username : " + nama);
+    print(" Password : " + pw);
+    print(" Ganti lewat panel (Ganti password) setelah login.");
+    print("=====================================\n");
 }
 
-async function mulai() {
+async function gabungHp() {
     const rl = require("readline").createInterface({ input: process.stdin });
     const lines = rl[Symbol.asyncIterator]();
     const tanya = async q => {
@@ -1616,20 +1623,11 @@ async function mulai() {
         if (done) process.exit(0);
         return value.trim();
     };
-    console.log("1. Buat link (HP utama)\n2. Masukkan link (HP tambahan)\n3. Buat / reset admin (HP utama)");
-    let pilih;
-    do pilih = await tanya("Pilih 1/2/3: "); while (!["1", "2", "3"].includes(pilih));
-    if (pilih === "1" || pilih === "3") {
-        await aturAdmin(tanya, pilih === "3");
-        rl.close();
-        return utama();
-    }
-
     const data = load();
     const name = await tanya(`Nama HP ini${data.name ? ` [Enter = ${data.name}]` : ""}: `) || data.name || "HP tambahan";
     let url, k;
     while (!k) {
-        const teks = await tanya(`Tempel link HP utama${data.hub ? " [Enter = link terakhir]" : ""}: `) || data.hub || "";
+        const teks = await tanya(`Tempel "Link HP tambahan" dari HP utama${data.hub ? " [Enter = link terakhir]" : ""}: `) || data.hub || "";
         try {
             url = new URL(teks);
             if (isAllowedHubUrl(url)) k = url.searchParams.get("key");
@@ -1640,6 +1638,14 @@ async function mulai() {
     const agentId = data.agentId || require("crypto").randomBytes(4).toString("hex");
     save({ ...load(), name, agentId, hub: url.href });
     await gabung(url.origin, k, agentId, name);
+}
+
+function mulai() {
+    const mode = process.argv[2];
+    if (mode === "reset") { siapkanAdmin(true, process.argv[3]); process.exit(0); }
+    if (mode === "join") return gabungHp();
+    siapkanAdmin(false);
+    utama();
 }
 mulai();
 process.on("SIGINT", () => {
