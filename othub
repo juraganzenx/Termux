@@ -318,6 +318,28 @@ function clearRobloxCache(acc) {
     console.log(`[${acc.username}] 🧹 Cache Roblox dibersihkan.`);
 }
 
+async function launchManualClient(acc, id) {
+    if (acc.launching) return false;
+    acc.launching = true;
+    try {
+        console.log(`[${acc.username}] Membuka client ${acc.package} untuk login manual...`);
+        setStatus(acc, "Login manual");
+        try { arrange(acc); } catch {}
+        su(`monkey -p ${acc.package} -c android.intent.category.LAUNCHER 1`);
+        await sleep(2500);
+        if (id !== run) return false;
+        const pid = su(`pidof ${acc.package} || true`);
+        acc.clientRunning = !!pid;
+        setStatus(acc, acc.clientRunning ? "Client terbuka - login manual" : "Gagal membuka client");
+        console.log(`[${acc.username}] ${acc.clientRunning ? "Client terbuka. Silakan login manual." : "Client belum terdeteksi."}`);
+        return acc.clientRunning;
+    } catch (e) {
+        setStatus(acc, "Gagal membuka client");
+        console.log(`[${acc.username}] Gagal membuka client: ${e.message}`);
+        return false;
+    } finally { acc.launching = false; }
+}
+
 async function launch(acc, link, id) {
     // Satu proses launch/rejoin saja untuk setiap akun.
     if (acc.launching) {
@@ -658,8 +680,11 @@ let active = [];
 async function start() {
     const cfg = load();
     if (!cfg.accounts.length) throw new Error("Akun belum diisi.");
-    if (!cfg.server) throw new Error("Place ID / link PS belum diisi.");
+    if (cfg.accounts.some(a => a.mode !== "manual") && !cfg.server) throw new Error("Place ID / link PS belum diisi.");
     if (!ready()) throw new Error("Root atau SQLite tidak tersedia.");
+
+    const modes = new Set(cfg.accounts.map(a => a.mode || "cookie"));
+    if (modes.size > 1) throw new Error("Jangan campur akun Cookie dan Manual dalam satu daftar. Gunakan satu mode login per HP.");
 
     const id = ++run;
     running = true;
@@ -669,6 +694,11 @@ async function start() {
 
     for (const acc of cfg.accounts) {
         if (id !== run) return;
+
+        if (acc.mode === "manual") {
+            list.push(acc);
+            continue;
+        }
 
         let cookieAktif = true;
 
@@ -730,6 +760,31 @@ async function start() {
     );
 
     active = list;
+
+    if (list.length && list.every(a => a.mode === "manual")) {
+        console.log(`[+] ${list.length} client manual akan dibuka. Login Roblox dilakukan sendiri pada tiap client.`);
+        for (const acc of list) {
+            if (id !== run) return;
+            await launchManualClient(acc, id);
+        }
+        console.log("Monitoring proses client aktif. Login dan masuk game dilakukan manual.");
+        while (id === run) {
+            await sleep(CHECK_INTERVAL);
+            for (const acc of list) {
+                if (id !== run) return;
+                try {
+                    const pid = su(`pidof ${acc.package} || true`);
+                    acc.clientRunning = !!pid;
+                    setStatus(acc, acc.clientRunning ? "Client aktif (login manual)" : "Client tertutup");
+                    if (!acc.clientRunning && fitur("rejoin")) {
+                        console.log(`[${acc.username}] Client tertutup, membuka ulang...`);
+                        await launchManualClient(acc, id);
+                    }
+                } catch (e) { console.log(`[${acc.username}] Cek client gagal: ${e.message}`); }
+            }
+        }
+        return;
+    }
 
     if (!list.length) {
         running = false;
@@ -842,116 +897,142 @@ function stop() {
 
 // ---------- AKSI DARI PANEL ----------
 
-async function addAccounts(text, mode = "import") {
-    const lines = String(text).split(/\r?\n/).map(l => l.trim()).filter(Boolean);
-    if (!lines.length) throw new Error("Paste data akun dulu.");
-    if (mode !== "import") throw new Error("Mode login tidak valid.");
+async function addAccounts(text, mode = "cookie") {
+    const lines = String(text)
+        .split(/\r?\n/)
+        .map(l => l.trim())
+        .filter(Boolean);
 
-    // Format: username:password:cookie. Password hanya dipakai sebagai kolom
-    // input/identifikasi; autentikasi dilakukan memakai cookie yang disediakan.
+    if (!lines.length) throw new Error("Masukkan username akun dulu.");
+
+    if (mode === "manual") {
+        if (lines.length > PACKAGES.length) throw new Error(`Maksimal ${PACKAGES.length} client.`);
+        const cfg = load();
+        const added = [];
+        for (const username of lines) {
+            if (!/^[A-Za-z0-9_]{3,20}$/.test(username)) throw new Error(`Username tidak valid: ${username}`);
+            const response = await fetch("https://users.roblox.com/v1/usernames/users", {
+                method: "POST", headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ usernames: [username], excludeBannedUsers: false }),
+                signal: AbortSignal.timeout(10000)
+            });
+            if (!response.ok) throw new Error(`Gagal mencari username ${username}: HTTP ${response.status}`);
+            const data = await response.json();
+            const user = data.data?.[0];
+            if (!user) throw new Error(`Username Roblox tidak ditemukan: ${username}`);
+            let acc = cfg.accounts.find(a => a.userId === user.id);
+            if (!acc) {
+                const pkg = PACKAGES.find(p => !cfg.accounts.some(a => a.package === p));
+                if (!pkg) throw new Error("Semua slot client sudah terpakai.");
+                acc = { package: pkg };
+                cfg.accounts.push(acc);
+            }
+            Object.assign(acc, { username: user.name, userId: user.id, mode: "manual", cookie: undefined, injected: false });
+            added.push(`${user.name} → ${acc.package}`);
+        }
+        cfg.accounts.sort((a,b) => PACKAGES.indexOf(a.package)-PACKAGES.indexOf(b.package));
+        save(cfg);
+        return `${added.length} akun manual disimpan: ${added.join(", ")}. Tekan Mulai untuk membuka client.`;
+    }
+
     const parsed = lines.map((line, i) => {
         const first = line.indexOf(":");
-        const last = line.lastIndexOf(":");
-        if (first < 1 || last <= first + 1 || last === line.length - 1)
-            throw new Error(`Format baris ${i + 1} salah. Gunakan username:password:cookie.`);
-        return {
-            username: line.slice(0, first).trim(),
-            password: line.slice(first + 1, last),
-            cookie: line.slice(last + 1).trim().replace(/^\.ROBLOSECURITY=/i, "").replace(/^['"]|['";]+$/g, "")
-        };
+        const second = line.indexOf(":", first + 1);
+
+        if (first < 1 || second < 0 || second === line.length - 1) {
+            throw new Error(
+                `Format baris ${i + 1} salah. Gunakan username:password:cookie`
+            );
+        }
+
+        const username = line.slice(0, first).trim();
+        const cookie = line.slice(second + 1)
+            .trim()
+            .replace(/^\.ROBLOSECURITY=/, "")
+            .replace(/^["']|["';]+$/g, "");
+
+        if (!username || !cookie) {
+            throw new Error(`Data baris ${i + 1} tidak lengkap.`);
+        }
+
+        return { username, cookie };
     });
 
     const cfg = load();
     const changed = new Map();
-    for (const item of parsed) {
-        if (!item.username || !item.password || !item.cookie)
-            throw new Error(`Data akun ${item.username || "(tanpa username)"} tidak lengkap.`);
-        let user;
-        try { user = await whoami(item.cookie); }
-        catch (e) {
-            const reason = e.status === 401 ? "Cookie expired atau tidak valid." :
-                e.status === 403 ? "Permintaan ditolak Roblox." :
-                e.status === 429 ? "Terlalu banyak permintaan." : e.message;
-            throw new Error(`Verifikasi akun ${item.username} gagal: ${reason}`);
+
+    // Verifikasi seluruh cookie sebelum menyimpan
+for (const [i, item] of parsed.entries()) {
+    let user;
+
+    try {
+        user = await whoami(item.cookie);
+    } catch (e) {
+        console.log(
+            `[VERIFY ERROR] ${item.username}: HTTP ${e.status || "-"} | ${e.message}`
+        );
+
+        let alasan = "Gagal menghubungi Roblox.";
+
+        if (e.status === 401) {
+            alasan = "Cookie expired atau tidak valid.";
+        } else if (e.status === 403) {
+            alasan = "Permintaan ditolak Roblox.";
+        } else if (e.status === 429) {
+            alasan = "Terlalu banyak permintaan. Coba beberapa saat lagi.";
+        } else if (e.name === "TimeoutError" || e.name === "AbortError") {
+            alasan = "Koneksi ke Roblox timeout.";
         }
-        if (user.name.toLowerCase() !== item.username.toLowerCase())
-            throw new Error(`Username cookie tidak cocok. Input: ${item.username}, akun cookie: ${user.name}.`);
-        console.log(`[VERIFY OK] ${user.name} (${user.id})`);
+
+        throw new Error(
+            `Verifikasi akun ${item.username} gagal: ${alasan}`
+        );
+    }
+
+    console.log(`[VERIFY OK] ${user.name} (${user.id})`);
 
         let acc = cfg.accounts.find(a => a.userId === user.id);
+
         if (!acc) {
-            const pkg = PACKAGES.find(p => !cfg.accounts.some(a => a.package === p));
-            if (!pkg) throw new Error("Semua package sudah terpakai.");
+            const pkg = PACKAGES.find(
+                p => !cfg.accounts.some(a => a.package === p)
+            );
+
+            if (!pkg) {
+                throw new Error("Semua package sudah terpakai.");
+            }
+
             acc = { package: pkg };
             cfg.accounts.push(acc);
         }
-        // Jangan simpan password. Cookie adalah kredensial sesi yang diperlukan.
-        Object.assign(acc, { username: user.name, userId: user.id, cookie: item.cookie, injected: false });
+
+        Object.assign(acc, {
+            username: user.name,
+            userId: user.id,
+            cookie: item.cookie,
+            mode: "cookie",
+            injected: false
+        });
+
         changed.set(user.id, acc);
     }
 
-    cfg.accounts.sort((a, b) => PACKAGES.indexOf(a.package) - PACKAGES.indexOf(b.package));
-    if (ready()) for (const acc of changed.values()) acc.injected = inject(acc);
-    save(cfg);
-    return `${changed.size} akun berhasil diimpor. Password tidak disimpan.`;
-}
+    cfg.accounts.sort(
+        (a, b) => PACKAGES.indexOf(a.package) -
+                  PACKAGES.indexOf(b.package)
+    );
 
-// Mode manual: pengguna login langsung di aplikasi Roblox clone pada HP.
-// Hub membaca cookie dari database WebView package tersebut, lalu memvalidasi
-// cookie ke endpoint authenticated Roblox sebelum menambah akun.
-async function importManualAccounts() {
-    if (!ready()) throw new Error("Root dan sqlite3 diperlukan untuk membaca sesi aplikasi.");
-    const cfg = load();
-    let imported = 0;
-    const errors = [];
-
-    for (const pkg of PACKAGES) {
-        const db = `/data/data/${pkg}/app_webview/Default/Cookies`;
-        const work = fs.mkdtempSync(path.join(process.env.HOME, "rbx_manual."));
-        const tmp = path.join(work, "Cookies");
-        try {
-            try { su(`[ -f '${db}' ]`); } catch { continue; }
-            su(`cp '${db}' '${tmp}' && chmod 600 '${tmp}'`);
-            const cookie = execFileSync("sqlite3", [tmp,
-                "SELECT value FROM cookies WHERE name='.ROBLOSECURITY' AND host_key LIKE '%roblox.com%' ORDER BY last_access_utc DESC LIMIT 1;"],
-                { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
-            if (!cookie) continue;
-
-            let user;
-            try { user = await whoami(cookie); }
-            catch (e) {
-                if (e.status === 401 || e.status === 403) continue;
-                errors.push(`${pkg}: ${e.message}`);
-                continue;
-            }
-
-            let acc = cfg.accounts.find(a => a.userId === user.id);
-            if (acc && acc.package !== pkg) {
-                // Pertahankan slot yang sudah terdaftar agar tidak memindahkan client.
-                Object.assign(acc, { username: user.name, cookie, injected: true });
-            } else {
-                acc = cfg.accounts.find(a => a.package === pkg);
-                if (acc && acc.userId !== user.id)
-                    cfg.accounts = cfg.accounts.filter(a => a.package !== pkg);
-                acc = cfg.accounts.find(a => a.userId === user.id) || { package: pkg };
-                Object.assign(acc, { username: user.name, userId: user.id, cookie, injected: true });
-                if (!cfg.accounts.some(a => a.userId === user.id)) cfg.accounts.push(acc);
-            }
-            imported++;
-            console.log(`[MANUAL LOGIN OK] ${user.name} (${pkg})`);
-        } catch (e) {
-            errors.push(`${pkg}: ${e.message}`);
-        } finally {
-            fs.rmSync(work, { recursive: true, force: true });
+    if (ready()) {
+        for (const acc of changed.values()) {
+            acc.injected = inject(acc);
         }
     }
 
-    cfg.accounts.sort((a, b) => PACKAGES.indexOf(a.package) - PACKAGES.indexOf(b.package));
     save(cfg);
-    if (!imported && errors.length) throw new Error(`Tidak ada sesi valid. ${errors[0]}`);
-    if (!imported) throw new Error("Tidak ditemukan sesi Roblox aktif. Login manual di salah satu aplikasi clone, lalu tekan Import sesi manual.");
-    return `${imported} sesi manual berhasil diimpor.`;
+
+    return `${changed.size} akun berhasil diproses.`;
 }
+
 
 function removeAccount(userId) {
     const cfg = load();
@@ -1080,8 +1161,7 @@ async function action(name, body) {
     if (busy) throw new Error("Masih memproses, tunggu sebentar.");
     busy = true;
     try {
-        if (name === "accounts") return await addAccounts(body.text, body.mode || "import");
-        if (name === "manual-import") return await importManualAccounts();
+        if (name === "accounts") return await addAccounts(body.text, body.mode || "cookie");
         if (name === "server") return setServer(body);
         if (name === "remove") return removeAccount(body.userId);
         if (name === "start") {
@@ -1112,6 +1192,8 @@ function state() {
             return {
                 id: c.userId,
                 name: c.username,
+                mode: c.mode || "cookie",
+                package: c.package,
                 status: running ? a.status || "Menunggu" : "Berhenti",
                 rejoins: a.rejoins || 0,
                 ramMb: ram.clients[c.userId]?.usedMb ?? null,
@@ -1166,16 +1248,12 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:240px;overflow:auto;f
 <div><button class="primary" onclick="send('start')">Mulai</button> <button onclick="send('stop')">Stop</button> <button class="danger" id="del" hidden onclick="hapusHp()">Hapus HP</button></div></div>
 <div id="list"></div></section>
 <details open><summary>Fitur</summary><div id="fitur"></div></details>
-<details><summary>Tambah akun</summary>
+<details><summary>Tambah akun / client</summary>
 <label for="loginMode">Mode login</label>
-<select id="loginMode" onchange="ubahModeLogin()" style="width:100%;margin:6px 0;padding:10px;border-radius:10px">
-<option value="import">Mode 1 — Username:Password:Cookie</option><option value="manual">Mode 2 — Login manual di aplikasi</option>
-</select>
-<textarea id="cookies" rows="5" placeholder="username1:password1:ROBLOSECURITY_COOKIE&#10;username2:password2:ROBLOSECURITY_COOKIE" style="-webkit-text-security:disc"></textarea>
-<p class="dim" id="loginHint">Format: username:password:cookie — satu akun per baris. Password tidak disimpan.</p>
-<button class="primary" id="addLoginBtn" onclick="send('accounts',{text:$('cookies').value,mode:'import'})">Import akun</button>
-<button id="manualLoginBtn" onclick="send('manual-import')" style="display:none">Import sesi dari aplikasi Roblox</button>
-<p class="dim">Mode manual: login sendiri di aplikasi Roblox clone pada HP ini, lalu tekan tombol import. Pastikan aplikasi sudah pernah dibuka dan sesi login masih aktif.</p></details>
+<select id="loginMode" onchange="modeHint()"><option value="cookie">Cookie (username:password:cookie)</option><option value="manual">Manual (username saja)</option></select>
+<p class="dim" id="modeHelp">Masukkan satu akun per baris dengan format username:password:cookie.</p>
+<textarea id="cookies" rows="5" placeholder="username1:password1:cookie1&#10;username2:password2:cookie2" style="-webkit-text-security:disc"></textarea>
+<button class="primary" onclick="send('accounts',{text:$('cookies').value,mode:$('loginMode').value})">Simpan akun</button></details>
 <details><summary>Server dan notif Discord</summary>
 <input id="value" placeholder="Place ID, link game, atau link private server"><button onclick="send('server',{value:$('value').value})">Simpan server</button>
 <input id="hook" type="password" placeholder="Link webhook (kosongkan untuk mematikan)"><button onclick="send('webhook',{value:$('hook').value})">Simpan notif</button></details>
@@ -1192,14 +1270,11 @@ async function call(url, body) {
   if (!r.ok) throw new Error(d.message);
   return d;
 }
-function ubahModeLogin() {
+function modeHint(){
   const manual = $("loginMode").value === "manual";
-  $("cookies").style.display = manual ? "none" : "block";
-  $("addLoginBtn").style.display = manual ? "none" : "inline-block";
-  $("manualLoginBtn").style.display = manual ? "inline-block" : "none";
-  $("loginHint").textContent = manual
-    ? "Login manual dilakukan langsung di aplikasi Roblox clone, bukan melalui panel."
-    : "Format: username:password:cookie — satu akun per baris. Password tidak disimpan.";
+  $("modeHelp").textContent = manual ? "Masukkan username Roblox saja, satu per baris. Hub akan menyiapkan slot client; login tetap dilakukan manual di tiap client." : "Masukkan satu akun per baris dengan format username:password:cookie.";
+  $("cookies").placeholder = manual ? "UsernameRoblox1\nUsernameRoblox2\nUsernameRoblox3\nUsernameRoblox4" : "username1:password1:cookie1\nusername2:password2:cookie2";
+  $("cookies").style.webkitTextSecurity = manual ? "none" : "disc";
 }
 async function send(name, body, id = selected) {
   $("msg").textContent = "Memproses...";
