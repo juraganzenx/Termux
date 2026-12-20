@@ -270,16 +270,9 @@ function tunnel() {
 // ---------- PENGATURAN PER USER (hanya berlaku untuk HP milik user itu) ----------
 const FITUR_DEFAULT = { notif: true, rejoin: true, press: true, antiAfk: false, shift: false };
 
-// Shift disimpan per HP (kunci "hp_<id>"). HP yang belum punya shift sendiri memakai shift lama per user.
-const kunciHp = id => "hp_" + id;
-function settingsHub(username, hpId) {
+function settingsHub(username) {
     const s = (load().userSettings || {})[username] || {};
-    const k = hpId ? kunciHp(hpId) : null;
-    const punya = k && Array.isArray(s.deviceShift?.[k]);
-    const shift = punya ? s.deviceShift[k] : normShift(s.shift);
-    // versi HP ikut berubah hanya saat shift HP itu diubah, HP lain tidak ikut menerapkan ulang
-    const v = Math.max(s.v || 1, (k && s.deviceShiftV?.[k]) || 0);
-    return { v, server: s.server || null, shift, features: { ...FITUR_DEFAULT, ...(s.features || {}) } };
+    return { v: s.v || 1, server: s.server || null, shift: normShift(s.shift), features: { ...FITUR_DEFAULT, ...(s.features || {}) } };
 }
 
 function ubahSettings(username, fn) {
@@ -378,9 +371,6 @@ function cekJeda(daftar) {
 }
 
 function setShift(username, body) {
-    const dev = agents.get(String(body.deviceId || ""));
-    if (!dev || dev.owner !== username) throw new Error("Pilih HP milikmu dulu, shift diatur per HP.");
-    const hpId = String(body.deviceId);
     const masuk = Array.isArray(body.shifts) ? body.shifts : [];
     if (masuk.length > MAKS_SHIFT) throw new Error("Maksimal " + MAKS_SHIFT + " shift.");
     const daftar = masuk.map((x, i) => {
@@ -389,14 +379,9 @@ function setShift(username, body) {
     }).filter(Boolean);
     cekJeda(daftar);
     const simpan = daftar.map(({ no, ...x }) => x);
-    const cfg = load();
-    const st = (cfg.userSettings ||= {})[username] ||= { v: 1, server: null, features: {} };
-    const k = kunciHp(hpId);
-    (st.deviceShift ||= {})[k] = simpan;
-    (st.deviceShiftV ||= {})[k] = Math.max(Date.now(), (st.deviceShiftV[k] || 0) + 1);
-    save(cfg);
+    ubahSettings(username, s => { s.shift = simpan; });
     const off = settingsHub(username).features.shift ? "" : " (toggle Shift akun masih mati)";
-    return (simpan.length ? simpan.length + " shift disimpan" : "Semua shift dihapus") + " dan dikirim ke " + dev.name + " saja." + off;
+    return (simpan.length ? simpan.length + " shift disimpan" : "Semua shift dihapus") + " dan dikirim ke HP milikmu." + off;
 }
 
 // ---------- NOTIF DISCORD ----------
@@ -466,7 +451,7 @@ function lapor(me, { id, name, state, results, events, v }) {
     for (const e of (events || []).slice(0, 20)) {
         kirimNotif(a.owner, `[${a.name} | ${a.owner}] ${String(e.text || "").slice(0, 300)}`);
     }
-    const st = settingsHub(a.owner, id);
+    const st = settingsHub(a.owner);
     return { commands: a.queue.splice(0), settings: v !== st.v ? st : undefined };
 }
 
@@ -616,14 +601,14 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:240px;overflow:auto;f
 <section><div class="bar"><div><h2 id="title"></h2><span class="dim" id="info"></span></div>
 <div><button class="primary" onclick="send('start')">Mulai</button> <button onclick="send('stop')">Stop</button> <button class="danger" id="del" hidden onclick="hapusHp()">Hapus HP</button></div></div>
 <div id="list"></div></section>
-<details><summary>Tambah akun Roblox ke HP ini</summary><textarea id="cookies" rows="5" placeholder="username1:password1:cookie1&#10;username2   (hanya username = akun manual, login sendiri di aplikasi)" style="-webkit-text-security:disc"></textarea>
+<details><summary>Tambah akun Roblox ke HP ini</summary><textarea id="cookies" rows="5" placeholder="username1:password1:cookie1&#10;username2:password2:cookie2" style="-webkit-text-security:disc"></textarea>
 <button class="primary" onclick="send('accounts',{text:$('cookies').value})">Tambah akun</button></details>
 </div>
 
 <div data-tab="server">
 <details open><summary>Fitur (hanya untuk HP milikmu)</summary><div id="fitur"></div></details>
-<details open><summary>Shift akun (per HP, sesuai HP yang dipilih)</summary>
-<p class="dim">Nyalakan toggle Shift akun di bagian Fitur. Akun yang jam shift-nya sudah lewat di-force close, lalu dibuka lagi saat shift-nya mulai. Maksimal 8 shift. Antar shift tidak boleh bertabrakan dan harus ada jeda minimal 1 menit (contoh: Shift 1 selesai 16:00, Shift 2 paling cepat mulai 16:01). Akun yang tidak dipilih di shift mana pun jalan terus. Jam mengikuti jam di HP. Shift diatur per HP: pilih HP di bagian Perangkat, daftar akun hanya dari HP itu, dan HP lain tidak ikut berubah.</p>
+<details open><summary>Shift akun (hanya untuk HP milikmu)</summary>
+<p class="dim">Nyalakan toggle Shift akun di bagian Fitur. Akun yang jam shift-nya sudah lewat di-force close, lalu dibuka lagi saat shift-nya mulai. Maksimal 8 shift. Antar shift tidak boleh bertabrakan dan harus ada jeda minimal 1 menit (contoh: Shift 1 selesai 16:00, Shift 2 paling cepat mulai 16:01). Akun yang tidak dipilih di shift mana pun jalan terus. Jam mengikuti jam di HP.</p>
 <p class="dim" id="shiftinfo"></p>
 <div id="shiftbox" oninput="shiftDirty=true" onchange="shiftDirty=true"><div id="shiftlist"></div></div>
 <button id="shiftadd" onclick="tambahShift()">Tambah shift</button> <button class="primary" onclick="simpanShift()">Simpan shift</button></details>
@@ -755,7 +740,6 @@ function hapusHp() {
 }
 function pick(id) {
   selected = id;
-  shiftDirty = false; shiftData = []; namaAkun.clear();
   for (const f of ["cookies"]) $(f).value = "";
   $("list").replaceChildren();
   $("log").textContent = $("info").textContent = "";
@@ -782,7 +766,7 @@ function renderUsers(list) {
 }
 const namaAkun = new Map(); // id akun -> nama, dikumpulkan dari HP milik sendiri
 const MAKS_SHIFT = 8;
-let shiftDirty = false, shiftData = [], shiftDraft = [], shiftRows = [], shiftSig = "", shiftHp = "", shiftOwn = true;
+let shiftDirty = false, shiftData = [], shiftDraft = [], shiftRows = [], shiftSig = "";
 function ambilSemua() {
   return shiftRows.map(r => ({
     start: r.a.value,
@@ -794,7 +778,7 @@ function renderShift(force) {
   if (shiftDirty && !force) return; // jangan timpa isian yang sedang diedit
   const sh = shiftDirty ? shiftDraft : (shiftData || []);
   const ids = [...new Set([...namaAkun.keys(), ...sh.flatMap(c => (c.accounts || []).map(String))])];
-  const sig = JSON.stringify([sh, shiftHp, shiftOwn, ids.map(id => [id, namaAkun.get(id) || ""])]);
+  const sig = JSON.stringify([sh, ids.map(id => [id, namaAkun.get(id) || ""])]);
   if (!force && sig === shiftSig) return; // tidak ada yang berubah, jangan gambar ulang
   shiftSig = sig;
   shiftRows = sh.map((c, n) => {
@@ -825,9 +809,8 @@ function renderShift(force) {
     return { root, a, b, box };
   });
   $("shiftlist").replaceChildren(...(shiftRows.length ? shiftRows.map(r => r.root) : [el("p", "dim", "Belum ada shift. Klik Tambah shift.")]));
-  $("shiftadd").disabled = !shiftOwn || shiftRows.length >= MAKS_SHIFT;
-  $("shiftinfo").textContent = (shiftOwn ? "HP: " + (shiftHp || "-") + " | " + shiftRows.length + " dari maksimal " + MAKS_SHIFT + " shift"
-    : "Pilih HP milikmu di bagian Perangkat untuk mengatur shift.");
+  $("shiftadd").disabled = shiftRows.length >= MAKS_SHIFT;
+  $("shiftinfo").textContent = shiftRows.length + " dari maksimal " + MAKS_SHIFT + " shift";
 }
 function tambahShift() {
   const d = ambilSemua();
@@ -841,12 +824,12 @@ function hapusShift(n) {
   shiftDraft = d; shiftDirty = true; renderShift(true);
 }
 async function simpanShift() {
-  const body = {shifts: ambilSemua(), deviceId: selected};
+  const body = {shifts: ambilSemua()};
   await send("shift", body, "");
   if ($("msg").textContent.indexOf("dikirim") > -1) { shiftDirty = false; shiftData = body.shifts; renderShift(true); }
 }
 function renderSettings(s) {
-  shiftData = s.shift; shiftHp = s.shiftHp || ""; shiftOwn = s.shiftOwn !== false; renderShift();
+  shiftData = s.shift; renderShift();
   $("srv").textContent = "Server saat ini: " + s.server;
   $("hooksts").textContent = "Webhook Discord: " + (s.webhook ? "sudah diatur" : "belum diatur");
   $("fitur").replaceChildren(...Object.entries(FITUR_UI).map(([k, [judul, ket]]) => {
@@ -884,11 +867,10 @@ async function refresh() {
     if (admin) {
       call("/api/users").then(d => renderUsers(d.users)).catch(() => {});
     }
+    call("/api/settings").then(renderSettings).catch(() => {});
     if (!devices.some(v => v.id === selected)) selected = devices[0] ? devices[0].id : "";
-    call("/api/settings" + (selected ? "?d=" + encodeURIComponent(selected) : "")).then(renderSettings).catch(() => {});
     const states = await Promise.all(devices.map(v => call(path(v.id, "state")).catch(e => { if (e.auth) throw e; return null; })));
-    namaAkun.clear();
-    devices.forEach((v, i) => { if (v.id === selected && v.owner === me.username && states[i]) for (const a of states[i].accounts) namaAkun.set(String(a.id), a.name); });
+    devices.forEach((v, i) => { if (v.owner === me.username && states[i]) for (const a of states[i].accounts) namaAkun.set(String(a.id), a.name); });
     renderShift();
     $("devs").replaceChildren(...devices.map((v, i) => {
       const s = states[i], tile = el("button", "phone" + (v.id === selected ? " on" : ""));
@@ -1027,10 +1009,8 @@ require("http").createServer(async (req, res) => {
             return reply(200, { message: "HP dihapus dari daftar." });
         }
         if (nama === "settings") {
-            const hp = agents.get(String(url.searchParams.get("d") || ""));
-            const milikku = !!hp && hp.owner === me.username;
-            const st = settingsHub(me.username, milikku ? url.searchParams.get("d") : null);
-            return reply(200, { server: st.server?.type || "belum diisi", features: st.features, shift: milikku ? st.shift : [], shiftHp: hp ? hp.name : "", shiftOwn: milikku, webhook: !!(load().userSettings || {})[me.username]?.webhook });
+            const st = settingsHub(me.username);
+            return reply(200, { server: st.server?.type || "belum diisi", features: st.features, shift: st.shift, webhook: !!(load().userSettings || {})[me.username]?.webhook });
         }
         if (["server", "webhook", "fitur", "shift"].includes(nama)) {
             // fitur, server, dan webhook milik masing-masing user, tidak memengaruhi user lain
