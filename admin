@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// ROBLOX HUB - SCRIPT ADMIN (panel web + user + server, Termux, Node 18+)
+// ROBLOX HUB - SCRIPT ADMIsN (panel web + user + server, Termux, Node 18+)
 // Tidak menjalankan Roblox sendiri. Admin mengatur user, server, dan memantau semua HP user.
 
 const fs = require("fs");
@@ -161,6 +161,7 @@ function kelolaUser(nama, body, me, token) {
             throw new Error("Harus tersisa minimal satu admin.");
         }
         cfg.users = cfg.users.filter(u => u !== target);
+        if (cfg.userSettings) delete cfg.userSettings[target.username];
         for (const [id, a] of agents) if (a.owner === target.username) agents.delete(id);
         save(cfg);
         tutupSesi(target.username);
@@ -248,23 +249,42 @@ function tunnel() {
     });
 }
 
-// ---------- PENGATURAN GLOBAL (dikirim ke semua HP user) ----------
+// ---------- PENGATURAN PER USER (hanya berlaku untuk HP milik user itu) ----------
 const FITUR_DEFAULT = { notif: true, rejoin: true, press: true, antiAfk: false };
 
-function settingsHub() {
-    const s = load().settings || {};
+function settingsHub(username) {
+    const s = (load().userSettings || {})[username] || {};
     return { v: s.v || 1, server: s.server || null, features: { ...FITUR_DEFAULT, ...(s.features || {}) } };
 }
 
-function ubahSettings(fn) {
+function ubahSettings(username, fn) {
     const cfg = load();
-    const s = cfg.settings ||= { v: 1, server: null, features: {} };
+    const s = (cfg.userSettings ||= {})[username] ||= { v: 1, server: null, features: {} };
     fn(s);
-    s.v = (s.v || 1) + 1; // HP user menerapkan ulang jika versinya berbeda
+    s.v = Math.max(Date.now(), (s.v || 1) + 1); // HP user menerapkan ulang jika versinya berbeda
     save(cfg);
 }
 
-function setServer({ value }) {
+// Pengaturan lama yang masih global dipindah ke akun admin, lalu dihapus dari level global.
+function migrasiPengaturan() {
+    const cfg = load();
+    if (!cfg.settings && !cfg.webhook) return;
+    const all = cfg.userSettings ||= {};
+    for (const u of cfg.users || []) {
+        if (u.role !== "admin" || all[u.username]) continue;
+        all[u.username] = {
+            v: cfg.settings?.v || 1,
+            server: cfg.settings?.server || null,
+            features: { ...(cfg.settings?.features || {}) },
+            webhook: cfg.webhook || ""
+        };
+    }
+    delete cfg.settings;
+    delete cfg.webhook;
+    save(cfg);
+}
+
+function setServer(username, { value }) {
     let text = String(value || "").trim();
     if (/^(www\.)?roblox\.com\//i.test(text)) text = "https://" + text;
     let type = "private";
@@ -276,22 +296,22 @@ function setServer({ value }) {
         type = "public";
         link = `https://www.roblox.com/games/start?placeId=${id}`;
     }
-    ubahSettings(s => { s.server = { type, link }; });
-    return `Server ${type} disimpan dan dikirim ke semua HP user.`;
+    ubahSettings(username, s => { s.server = { type, link }; });
+    return `Server ${type} disimpan dan dikirim ke HP milikmu.`;
 }
 
-function setFitur({ name, value }) {
+function setFitur(username, { name, value }) {
     if (!(name in FITUR_DEFAULT)) throw new Error("Fitur tidak dikenal.");
-    ubahSettings(s => { s.features = { ...s.features, [name]: !!value }; });
+    ubahSettings(username, s => { s.features = { ...s.features, [name]: !!value }; });
     return `Fitur ${name} ${value ? "aktif" : "dimatikan"}.`;
 }
 
 // ---------- NOTIF DISCORD ----------
-// Webhook hanya ada di admin. HP user mengirim kejadian lewat admin.
-async function kirimNotif(text, force = false) {
-    const url = load().webhook;
+// Webhook disimpan per user. HP user mengirim kejadian lewat admin ke webhook pemiliknya.
+async function kirimNotif(username, text, force = false) {
+    const url = (load().userSettings || {})[username]?.webhook;
     if (!url) return false;
-    if (!force && !settingsHub().features.notif) return false;
+    if (!force && !settingsHub(username).features.notif) return false;
     try {
         const res = await fetch(url, {
             method: "POST",
@@ -307,23 +327,24 @@ async function kirimNotif(text, force = false) {
     }
 }
 
-async function setWebhook(value) {
+async function setWebhook(username, value) {
     const url = String(value || "").trim();
     if (url && !/^https:\/\/(ptb\.|canary\.)?discord(app)?\.com\/api\/webhooks\/\d+\/[\w-]+$/.test(url)) {
         throw new Error("Itu bukan link webhook Discord.");
     }
     const cfg = load();
-    cfg.webhook = url;
+    const s = (cfg.userSettings ||= {})[username] ||= { v: 1, server: null, features: {} };
+    s.webhook = url;
     save(cfg);
     if (!url) return "Webhook dihapus.";
-    const off = settingsHub().features.notif ? "" : " (toggle Notifikasi masih mati)";
-    return ((await kirimNotif("✅ Notif Roblox Hub aktif.", true)) ? "Webhook tersimpan, cek Discord." : "Disimpan, tapi tes gagal.") + off;
+    const off = settingsHub(username).features.notif ? "" : " (toggle Notifikasi masih mati)";
+    return ((await kirimNotif(username, "✅ Notif Roblox Hub aktif.", true)) ? "Webhook tersimpan, cek Discord." : "Disimpan, tapi tes gagal.") + off;
 }
 
-async function aksiHub(nama, body) {
-    if (nama === "server") return setServer(body);
-    if (nama === "webhook") return await setWebhook(body.value);
-    if (nama === "fitur") return setFitur(body);
+async function aksiHub(nama, body, username) {
+    if (nama === "server") return setServer(username, body);
+    if (nama === "webhook") return await setWebhook(username, body.value);
+    if (nama === "fitur") return setFitur(username, body);
     throw new Error("Aksi tidak dikenal.");
 }
 
@@ -341,9 +362,9 @@ function lapor(me, { id, name, state, results, events, v }) {
     Object.assign(a, { name: String(name || "HP").slice(0, 30), state, seen: Date.now() });
     for (const r of results || []) a.waiting.get(r.n)?.(r);
     for (const e of (events || []).slice(0, 20)) {
-        kirimNotif(`[${a.name} | ${a.owner}] ${String(e.text || "").slice(0, 300)}`);
+        kirimNotif(a.owner, `[${a.name} | ${a.owner}] ${String(e.text || "").slice(0, 300)}`);
     }
-    const st = settingsHub();
+    const st = settingsHub(a.owner);
     return { commands: a.queue.splice(0), settings: v !== st.v ? st : undefined };
 }
 
@@ -419,6 +440,7 @@ function mulai() {
     if (process.argv[2] === "reset") { siapkanAdmin(true, process.argv[3]); process.exit(0); }
     cekDependensi();
     siapkanAdmin(false);
+    migrasiPengaturan();
     utama();
 }
 // ---------- HALAMAN ----------
@@ -497,11 +519,11 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:240px;overflow:auto;f
 </div>
 
 <div data-tab="server">
-<details open><summary>Fitur (berlaku untuk semua HP user)</summary><div id="fitur"></div></details>
-<details open><summary>Server (berlaku untuk semua HP user)</summary>
+<details open><summary>Fitur (hanya untuk HP milikmu)</summary><div id="fitur"></div></details>
+<details open><summary>Server (hanya untuk HP milikmu)</summary>
 <p class="dim" id="srv"></p>
 <input id="value" placeholder="Place ID, link game, atau link private server"><button onclick="send('server',{value:$('value').value},'')">Simpan server</button></details>
-<details open><summary>Notif Discord (berlaku untuk semua HP user)</summary>
+<details open><summary>Notif Discord (hanya untuk HP milikmu)</summary>
 <p class="dim" id="hooksts"></p>
 <input id="hook" type="password" placeholder="Link webhook (kosongkan untuk mematikan)"><button onclick="send('webhook',{value:$('hook').value},'')">Simpan notif</button></details>
 </div>
@@ -819,12 +841,12 @@ require("http").createServer(async (req, res) => {
             return reply(200, { message: "HP dihapus dari daftar." });
         }
         if (nama === "settings") {
-            const st = settingsHub();
-            return reply(200, { server: st.server?.type || "belum diisi", features: st.features, webhook: !!load().webhook });
+            const st = settingsHub(me.username);
+            return reply(200, { server: st.server?.type || "belum diisi", features: st.features, webhook: !!(load().userSettings || {})[me.username]?.webhook });
         }
         if (["server", "webhook", "fitur"].includes(nama)) {
-            // fitur, server, dan webhook boleh diubah semua user yang login
-            return reply(200, { message: await aksiHub(nama, body) });
+            // fitur, server, dan webhook milik masing-masing user, tidak memengaruhi user lain
+            return reply(200, { message: await aksiHub(nama, body, me.username) });
         }
         if (["users", "user-add", "user-remove", "user-password", "password"].includes(nama)) {
             return reply(200, kelolaUser(nama, body, me, token));
