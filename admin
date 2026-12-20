@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// ROBLOX HUB - SCRIPT ADMIsN (panel web + user + server, Termux, Node 18+)
+// ROBLOX HUB - SCRIPT ADMIN (panel web + user + server, Termux, Node 18+)
 // Tidak menjalankan Roblox sendiri. Admin mengatur user, server, dan memantau semua HP user.
 
 const fs = require("fs");
@@ -60,13 +60,24 @@ function cekPasswordBaru(pw) {
     if (String(pw).length > 100) throw new Error("Password terlalu panjang.");
 }
 
-function buatUser(username, password, role) {
+// Batas jumlah HP per user. Kosong = tanpa batas (null), 0 = tidak boleh ada HP.
+function cekBatasHp(v) {
+    if (v === undefined || v === null || String(v).trim() === "") return null;
+    const n = Number(v);
+    if (!Number.isInteger(n) || n < 0 || n > 1000) throw new Error("Batas HP harus angka bulat 0-1000, atau kosong untuk tanpa batas.");
+    return n;
+}
+
+function buatUser(username, password, role, maxHp) {
     cekNama(username);
     cekPasswordBaru(password);
     if (role !== "admin" && role !== "user") throw new Error("Peran tidak valid.");
+    const batas = cekBatasHp(maxHp);
     const cfg = load();
     if (findUser(cfg, username)) throw new Error("Username sudah dipakai.");
-    (cfg.users ||= []).push({ username, ...hashPw(password), role, createdAt: Date.now() });
+    const u = { username, ...hashPw(password), role, createdAt: Date.now() };
+    if (batas !== null) u.maxHp = batas;
+    (cfg.users ||= []).push(u);
     save(cfg);
 }
 
@@ -117,7 +128,7 @@ function sesiDari(req) {
     if (s.exp < Date.now()) { sessions.delete(token); return null; }
     const u = findUser(load(), s.username);
     if (!u) { sessions.delete(token); return null; }
-    return { token, me: { username: u.username, role: u.role } };
+    return { token, me: { username: u.username, role: u.role, maxHp: u.maxHp ?? null } };
 }
 
 function kelolaUser(nama, body, me, token) {
@@ -138,12 +149,13 @@ function kelolaUser(nama, body, me, token) {
             users: (cfg.users || []).map(u => ({
                 username: u.username,
                 role: u.role,
+                maxHp: u.maxHp ?? null,
                 hp: [...agents.values()].filter(a => a.owner === u.username).length
             }))
         };
     }
     if (nama === "user-add") {
-        buatUser(String(body.username || "").trim(), body.password, body.role === "admin" ? "admin" : "user");
+        buatUser(String(body.username || "").trim(), body.password, body.role === "admin" ? "admin" : "user", body.maxHp);
         return { message: "User " + body.username + " dibuat." };
     }
     const target = findUser(cfg, body.username);
@@ -154,6 +166,12 @@ function kelolaUser(nama, body, me, token) {
         save(cfg);
         tutupSesi(target.username);
         return { message: "Password " + target.username + " diganti." };
+    }
+    if (nama === "user-limit") {
+        const batas = cekBatasHp(body.maxHp);
+        if (batas === null) delete target.maxHp; else target.maxHp = batas;
+        save(cfg);
+        return { message: "Batas HP " + target.username + ": " + (batas === null ? "tanpa batas." : batas + " HP.") };
     }
     if (nama === "user-remove") {
         if (target.username === me.username) throw new Error("Tidak bisa menghapus akun sendiri.");
@@ -358,6 +376,14 @@ function lapor(me, { id, name, state, results, events, v }) {
     if (!/^\w+$/.test(id || "")) throw new Error("ID tidak valid.");
     let a = agents.get(id);
     if (a && a.owner !== me.username) throw new Error("ID perangkat ini dipakai user lain.");
+    if (me.maxHp != null) {
+        // HP urutan pertama (sesuai waktu daftar) yang boleh jalan; HP baru atau kelebihan ditolak
+        const milik = [...agents].filter(([, x]) => x.owner === me.username).map(([k]) => k);
+        const urutan = a ? milik.indexOf(id) : milik.length;
+        if (urutan >= me.maxHp) {
+            throw Object.assign(new Error("Batas HP tercapai (" + me.maxHp + " HP). Hapus HP yang tidak dipakai di panel, atau minta admin menaikkan batas."), { status: 403 });
+        }
+    }
     if (!a) { a = { queue: [], waiting: new Map(), owner: me.username }; agents.set(id, a); }
     Object.assign(a, { name: String(name || "HP").slice(0, 30), state, seen: Date.now() });
     for (const r of results || []) a.waiting.get(r.n)?.(r);
@@ -534,6 +560,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:240px;overflow:auto;f
 <input id="nu" placeholder="Username (3-20 karakter)" autocomplete="off">
 <input id="np" type="password" placeholder="Password (min 6 karakter)" autocomplete="new-password">
 <select id="nr"><option value="user">User</option><option value="admin">Admin</option></select>
+<input id="nm" type="number" min="0" max="1000" placeholder="Batas jumlah HP (kosong = tanpa batas)" autocomplete="off">
 <button class="primary" onclick="tambahUser()">Daftarkan user</button></section>
 <section><h2>Daftar user</h2><div id="users"></div></section>
 </div>
@@ -570,10 +597,14 @@ function terapkanTab() {
   }
   for (const b of document.querySelectorAll("#tabs button")) b.classList.toggle("on", b.dataset.t === tabAktif);
 }
+function labelWho() {
+  const kuota = me.role !== "admin" && me.maxHp != null ? " | HP " + devices.length + "/" + me.maxHp : "";
+  $("who").textContent = me.username + " (" + (me.role === "admin" ? "admin" : "user") + ")" + kuota;
+}
 function tampilApp() {
   $("login").classList.add("hidden");
   $("app").classList.remove("hidden");
-  $("who").textContent = me.username + " (" + (me.role === "admin" ? "admin" : "user") + ")";
+  labelWho();
   for (const e of document.querySelectorAll(".adm")) e.classList.toggle("hidden", me.role !== "admin");
   selected = "";
   tabAktif = "perangkat";
@@ -648,19 +679,21 @@ function pick(id) {
   refresh();
 }
 async function tambahUser() {
-  await send("user-add", {username: $("nu").value.trim(), password: $("np").value, role: $("nr").value}, "");
-  if ($("msg").textContent.indexOf("dibuat") > -1) { $("nu").value = ""; $("np").value = ""; }
+  await send("user-add", {username: $("nu").value.trim(), password: $("np").value, role: $("nr").value, maxHp: $("nm").value}, "");
+  if ($("msg").textContent.indexOf("dibuat") > -1) { $("nu").value = ""; $("np").value = ""; $("nm").value = ""; }
 }
 function renderUsers(list) {
   $("users").replaceChildren(...list.map(u => {
     const row = el("div", "acc"), info = el("div", "");
-    info.append(el("b", "", u.username), el("br", ""), el("small", "", u.hp + " HP tersambung"));
+    info.append(el("b", "", u.username), el("br", ""), el("small", "", u.hp + " HP terdaftar | batas: " + (u.maxHp == null ? "tanpa batas" : u.maxHp + " HP")));
+    const lim = el("button", "", "Batas HP");
+    lim.onclick = () => { const v = prompt("Batas jumlah HP untuk " + u.username + " (angka, kosongkan = tanpa batas):", u.maxHp == null ? "" : u.maxHp); if (v !== null) send("user-limit", {username: u.username, maxHp: v}, ""); };
     const pw = el("button", "", "Reset password");
     pw.onclick = () => { const p = prompt("Password baru untuk " + u.username + " (min 6 karakter):"); if (p !== null) send("user-password", {username: u.username, password: p}, ""); };
     const del = el("button", "danger", "Hapus");
     del.disabled = u.username === me.username;
     del.onclick = () => { if (confirm("Hapus user " + u.username + "? HP-nya akan terputus.")) send("user-remove", {username: u.username}, ""); };
-    row.append(info, el("span", "badge " + (u.role === "admin" ? "warn" : ""), u.role), pw, del);
+    row.append(info, el("span", "badge " + (u.role === "admin" ? "warn" : ""), u.role), lim, pw, del);
     return row;
   }));
 }
@@ -698,6 +731,7 @@ async function refresh() {
   const admin = me.role === "admin";
   try {
     devices = await call("/api/devices");
+    if (!admin) { me = (await call("/api/me")).user; labelWho(); }
     if (admin) {
       call("/api/users").then(d => renderUsers(d.users)).catch(() => {});
     }
@@ -848,7 +882,7 @@ require("http").createServer(async (req, res) => {
             // fitur, server, dan webhook milik masing-masing user, tidak memengaruhi user lain
             return reply(200, { message: await aksiHub(nama, body, me.username) });
         }
-        if (["users", "user-add", "user-remove", "user-password", "password"].includes(nama)) {
+        if (["users", "user-add", "user-remove", "user-password", "user-limit", "password"].includes(nama)) {
             return reply(200, kelolaUser(nama, body, me, token));
         }
         throw new Error("Aksi tidak dikenal.");
