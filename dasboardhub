@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// ROBLOX HUB V5 (login admin/user) - basis V4 1806 + AUTO PRaESS CAPTCHA + NGROK - panel web (diatur dari PC) (Termux + root, Node 18+)
+// ROBLOX HUB V5 (login admin/user) - basis V4 1806 + AUTO PRESS CAPTCHA + NGROK - panel web (diatur dari PC) (Termux + root, Node 18+)
 
 const fs = require("fs");
 const path = require("path");
@@ -1241,6 +1241,9 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:240px;overflow:auto;f
 .center form>*{width:100%}
 #msg{position:fixed;left:16px;right:16px;bottom:16px;max-width:600px;margin:auto;padding:12px 16px;border-radius:12px;background:var(--text);color:var(--bg)}
 #msg:empty{display:none}
+.tabs{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px}
+.tabs button.on{background:var(--accent);border-color:var(--accent);color:var(--bg)}
+.tabhide{display:none!important}
 </style>
 
 <div id="login" class="hidden"><section class="center">
@@ -1255,25 +1258,40 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:240px;overflow:auto;f
 <div class="bar"><div><h1>Roblox Hub V5</h1>
 <div class="who"><span class="dim" id="who"></span><button onclick="gantiPw()">Ganti password</button><button onclick="keluar()">Keluar</button></div></div>
 <div class="adm"><button class="primary" onclick="all('start')">Mulai semua</button> <button onclick="all('stop')">Stop semua</button></div></div>
+<div class="tabs adm" id="tabs">
+<button data-t="perangkat" onclick="tab('perangkat')">Perangkat</button>
+<button data-t="server" onclick="tab('server')">Server dan fitur</button>
+<button data-t="user" onclick="tab('user')">User</button>
+<button data-t="log" onclick="tab('log')">Log</button></div>
+
+<div data-tab="perangkat">
 <div id="devs" class="adm"></div>
 <p class="dim adm">Untuk menambah HP: jalankan skrip di HP itu, pilih "Masukkan link", lalu tempel "Link HP tambahan" yang tampil di console HP utama.</p>
 <section><div class="bar"><div><h2 id="title"></h2><span class="dim" id="info"></span></div>
 <div class="adm"><button class="primary" onclick="send('start')">Mulai</button> <button onclick="send('stop')">Stop</button> <button class="danger" id="del" hidden onclick="hapusHp()">Hapus HP</button></div></div>
 <div id="list"></div></section>
-<details open class="adm"><summary>Fitur</summary><div id="fitur"></div></details>
-<details><summary>Tambah akun</summary><textarea id="cookies" rows="5" placeholder="username1:password1:cookie1&#10;username2:password2:cookie2" style="-webkit-text-security:disc"></textarea>
+<details><summary>Tambah akun Roblox</summary><textarea id="cookies" rows="5" placeholder="username1:password1:cookie1&#10;username2:password2:cookie2" style="-webkit-text-security:disc"></textarea>
 <button class="primary" onclick="send('accounts',{text:$('cookies').value})">Tambah akun</button></details>
-<details class="adm"><summary>Server dan notif Discord</summary>
+</div>
+
+<div data-tab="server">
+<details open><summary>Fitur</summary><div id="fitur"></div></details>
+<details open><summary>Server dan notif Discord</summary>
 <input id="value" placeholder="Place ID, link game, atau link private server"><button onclick="send('server',{value:$('value').value})">Simpan server</button>
 <input id="hook" type="password" placeholder="Link webhook (kosongkan untuk mematikan)"><button onclick="send('webhook',{value:$('hook').value})">Simpan notif</button></details>
-<details class="adm"><summary>Kelola user</summary>
-<div id="users"></div>
-<h2 style="margin-top:14px">Tambah user</h2>
+</div>
+
+<div data-tab="user">
+<section><h2>Daftarkan user baru</h2>
+<p class="dim">User tidak bisa mendaftar sendiri. Hanya admin yang membuat akun login, lalu kasih username dan passwordnya ke orangnya.</p>
 <input id="nu" placeholder="Username (3-20 karakter)" autocomplete="off">
 <input id="np" type="password" placeholder="Password (min 6 karakter)" autocomplete="new-password">
 <select id="nr"><option value="user">User</option><option value="admin">Admin</option></select>
-<button class="primary" onclick="tambahUser()">Tambah user</button></details>
-<details><summary>Log aktivitas</summary><pre id="log"></pre></details>
+<button class="primary" onclick="tambahUser()">Daftarkan user</button></section>
+<section><h2>Daftar user</h2><div id="users"></div></section>
+</div>
+
+<div data-tab="log"><section><h2>Log aktivitas</h2><pre id="log"></pre></section></div>
 </div>
 <div id="msg" role="status" onclick="this.textContent=''" ></div>
 <script>
@@ -1299,7 +1317,20 @@ function tampilApp() {
   $("who").textContent = me.username + " (" + (me.role === "admin" ? "admin" : "user") + ")";
   for (const e of document.querySelectorAll(".adm")) e.classList.toggle("hidden", me.role !== "admin");
   selected = "";
+  tabAktif = "perangkat";
+  terapkanTab();
   refresh();
+}
+let tabAktif = "perangkat";
+function tab(t) { tabAktif = t; terapkanTab(); }
+function terapkanTab() {
+  const admin = me && me.role === "admin";
+  // user biasa selalu melihat akun dan log saja, tanpa tab
+  for (const e of document.querySelectorAll("[data-tab]")) {
+    const t = e.dataset.tab;
+    e.classList.toggle("tabhide", admin ? t !== tabAktif : (t !== "perangkat" && t !== "log"));
+  }
+  for (const b of document.querySelectorAll("#tabs button")) b.classList.toggle("on", b.dataset.t === tabAktif);
 }
 async function masuk(ev) {
   ev.preventDefault();
