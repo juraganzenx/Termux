@@ -591,7 +591,7 @@ async function scan(accounts) {
 
 
 // ---------- SHIFT ----------
-// Fitur Shift: tiap akun boleh dimasukkan ke Shift 1 / Shift 2 (jam mulai-selesai mengikuti jam HP ini).
+// Fitur Shift: 1-8 shift, tiap shift punya jam mulai-selesai (mengikuti jam HP ini) dan daftar akun.
 // Akun di luar jam shift-nya di-force close; akun yang tidak masuk shift mana pun jalan terus.
 const menit = t => {
     const m = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(String(t || ""));
@@ -607,8 +607,9 @@ function dalamShift(sh, now = new Date()) {
 
 function harusJalan(acc, now = new Date()) {
     if (!fitur("shift")) return true;
-    const sh = load().shift || {};
-    const milik = [sh.s1, sh.s2].filter(x => Array.isArray(x?.accounts) && x.accounts.map(String).includes(String(acc.userId)));
+    const sh = load().shift;
+    const daftar = Array.isArray(sh) ? sh : [sh?.s1, sh?.s2]; // bentuk lama {s1, s2} tetap terbaca
+    const milik = daftar.filter(x => Array.isArray(x?.accounts) && x.accounts.map(String).includes(String(acc.userId)));
     if (!milik.length) return true; // tidak masuk shift mana pun: jalan terus
     return milik.some(x => dalamShift(x, now));
 }
