@@ -1,0 +1,843 @@
+#!/usr/bin/env node
+// ROBLOX HUB - SCRIPT ADMIN (panel web + user + server, Termux, Node 18+)
+// Tidak menjalankan Roblox sendiri. Admin mengatur user, server, dan memantau semua HP user.
+
+const fs = require("fs");
+const path = require("path");
+const { execFileSync, spawn } = require("child_process");
+
+const BASE = path.join(process.env.HOME, ".roblox_dashboard");
+const CONFIG = path.join(BASE, "config.json");
+const PORT = Number(process.env.PORT) || 3000;
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const print = console.log;
+
+// ---------- CONFIG ----------
+function load() {
+    try {
+        return JSON.parse(fs.readFileSync(CONFIG, "utf8"));
+    } catch (e) {
+        if (e.code !== "ENOENT") {
+            console.log("[!] config.json rusak: " + e.message);
+            process.exit(1);
+        }
+        return { users: [] };
+    }
+}
+
+function save(cfg) {
+    fs.mkdirSync(BASE, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(CONFIG, JSON.stringify(cfg, null, 2), { mode: 0o600 });
+}
+
+// ---------- LOGIN & PERAN ----------
+// admin : setup server, webhook, fitur, kelola user, kontrol semua HP user
+// user  : login, kontrol HP dan akun Roblox miliknya sendiri
+const crypto = require("crypto");
+const SESSION_TTL = 7 * 24 * 3600 * 1000;
+const sessions = new Map();    // token -> { username, exp }
+const loginFails = new Map();  // "ip|user" -> { n, until }
+
+const hashPw = (pw, salt = crypto.randomBytes(16).toString("hex")) =>
+    ({ salt, hash: crypto.scryptSync(String(pw), salt, 64).toString("hex") });
+
+function cekPw(u, pw) {
+    const a = crypto.scryptSync(String(pw || ""), u.salt, 64);
+    const b = Buffer.from(u.hash, "hex");
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+const findUser = (cfg, name) =>
+    (cfg.users || []).find(u => u.username.toLowerCase() === String(name || "").toLowerCase());
+
+function cekNama(nama) {
+    if (!/^[A-Za-z0-9_.-]{3,20}$/.test(nama || "")) {
+        throw new Error("Username 3-20 karakter: huruf, angka, titik, strip, underscore.");
+    }
+}
+function cekPasswordBaru(pw) {
+    if (String(pw || "").length < 6) throw new Error("Password minimal 6 karakter.");
+    if (String(pw).length > 100) throw new Error("Password terlalu panjang.");
+}
+
+function buatUser(username, password, role) {
+    cekNama(username);
+    cekPasswordBaru(password);
+    if (role !== "admin" && role !== "user") throw new Error("Peran tidak valid.");
+    const cfg = load();
+    if (findUser(cfg, username)) throw new Error("Username sudah dipakai.");
+    (cfg.users ||= []).push({ username, ...hashPw(password), role, createdAt: Date.now() });
+    save(cfg);
+}
+
+// Dipakai dari terminal: buat admin pertama atau reset password admin
+function setAdmin(username, password) {
+    cekNama(username);
+    cekPasswordBaru(password);
+    const cfg = load();
+    const u = findUser(cfg, username);
+    if (u) Object.assign(u, hashPw(password), { role: "admin" });
+    else (cfg.users ||= []).push({ username, ...hashPw(password), role: "admin", createdAt: Date.now() });
+    save(cfg);
+}
+
+function tutupSesi(username, kecuali) {
+    for (const [t, s] of sessions) {
+        if (s.username.toLowerCase() === username.toLowerCase() && t !== kecuali) sessions.delete(t);
+    }
+}
+
+function login(username, password, ip) {
+    const k = ip + "|" + String(username).toLowerCase();
+    const f = loginFails.get(k);
+    if (f && f.until > Date.now()) throw Object.assign(new Error("Terlalu banyak percobaan. Coba lagi beberapa menit lagi."), { status: 429 });
+    const u = findUser(load(), username);
+    // tetap hitung hash walau user tidak ada, supaya waktu respons sama
+    const ok = u ? cekPw(u, password) : (hashPw(password), false);
+    if (!ok) {
+        const n = (f?.n || 0) + 1;
+        loginFails.set(k, { n, until: n >= 5 ? Date.now() + 10 * 60 * 1000 : 0 });
+        throw Object.assign(new Error("Username atau password salah."), { status: 401 });
+    }
+    loginFails.delete(k);
+    const token = crypto.randomBytes(32).toString("hex");
+    sessions.set(token, { username: u.username, exp: Date.now() + SESSION_TTL });
+    return { token, user: { username: u.username, role: u.role } };
+}
+
+function tokenDari(req) {
+    return /(?:^|;\s*)sid=([a-f0-9]{64})/.exec(req.headers.cookie || "")?.[1] || null;
+}
+
+// Peran selalu dibaca ulang dari config, jadi user yang dihapus langsung kehilangan akses
+function sesiDari(req) {
+    const token = tokenDari(req);
+    const s = token && sessions.get(token);
+    if (!s) return null;
+    if (s.exp < Date.now()) { sessions.delete(token); return null; }
+    const u = findUser(load(), s.username);
+    if (!u) { sessions.delete(token); return null; }
+    return { token, me: { username: u.username, role: u.role } };
+}
+
+function kelolaUser(nama, body, me, token) {
+    if (nama === "password") {
+        const cfg = load();
+        const u = findUser(cfg, me.username);
+        if (!u || !cekPw(u, body.old)) throw new Error("Password lama salah.");
+        cekPasswordBaru(body.password);
+        Object.assign(u, hashPw(body.password));
+        save(cfg);
+        tutupSesi(me.username, token);
+        return { message: "Password diganti." };
+    }
+    if (me.role !== "admin") throw new Error("Hanya admin yang bisa mengelola user.");
+    const cfg = load();
+    if (nama === "users") {
+        return {
+            users: (cfg.users || []).map(u => ({
+                username: u.username,
+                role: u.role,
+                hp: [...agents.values()].filter(a => a.owner === u.username).length
+            }))
+        };
+    }
+    if (nama === "user-add") {
+        buatUser(String(body.username || "").trim(), body.password, body.role === "admin" ? "admin" : "user");
+        return { message: "User " + body.username + " dibuat." };
+    }
+    const target = findUser(cfg, body.username);
+    if (!target) throw new Error("User tidak ditemukan.");
+    if (nama === "user-password") {
+        cekPasswordBaru(body.password);
+        Object.assign(target, hashPw(body.password));
+        save(cfg);
+        tutupSesi(target.username);
+        return { message: "Password " + target.username + " diganti." };
+    }
+    if (nama === "user-remove") {
+        if (target.username === me.username) throw new Error("Tidak bisa menghapus akun sendiri.");
+        if (target.role === "admin" && cfg.users.filter(u => u.role === "admin").length <= 1) {
+            throw new Error("Harus tersisa minimal satu admin.");
+        }
+        cfg.users = cfg.users.filter(u => u !== target);
+        for (const [id, a] of agents) if (a.owner === target.username) agents.delete(id);
+        save(cfg);
+        tutupSesi(target.username);
+        return { message: "User " + target.username + " dihapus." };
+    }
+    throw new Error("Aksi tidak dikenal.");
+}
+
+function parseServerLink(text) {
+    try {
+        const url = new URL(text);
+        if (!/(^|\.)roblox\.com$/.test(url.hostname)) return null;
+        const safe = v => v && /^[\w-]+$/.test(v) ? v : null;
+
+        const share = safe(url.searchParams.get("code"));
+        if (share) return `https://www.roblox.com/share?code=${share}&type=Server`;
+
+        const linkCode = safe(url.searchParams.get("privateServerLinkCode"));
+        const place = url.pathname.match(/\/games\/(\d+)/)?.[1];
+        if (linkCode && place) return `roblox://placeId=${place}&linkCode=${linkCode}`;
+    } catch {}
+    return null;
+}
+
+let publicLink = "";
+
+// Jalankan ngrok melalui Debian Proot. Panel tetap berjalan di Termux;
+// ngrok di Debian meneruskan localhost:${PORT} melalui jaringan loopback yang sama.
+function tunnel() {
+    const child = spawn("proot-distro", [
+        "login", "debian", "--", "sh", "-c",
+        "exec $(command -v ngrok || echo /usr/local/bin/ngrok) http " + PORT
+    ], { stdio: ["ignore", "pipe", "pipe"] });
+
+    let announced = false;
+    let checking = false;
+    const announceTimer = setInterval(async () => {
+        if (announced || checking) return;
+        checking = true;
+        try {
+            // Ambil URL dari local ngrok agent API, bukan parsing teks log.
+            const response = await fetch("http://127.0.0.1:4040/api/tunnels", {
+                signal: AbortSignal.timeout(2500)
+            });
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+            const data = await response.json();
+            const tunnelInfo = (data.tunnels || []).find(item =>
+                typeof item.public_url === "string" && item.public_url.startsWith("https://")
+            );
+            if (tunnelInfo) {
+                const url = new URL(tunnelInfo.public_url);
+                publicLink = url.origin + "/";
+                announced = true;
+                print(`\nLink panel (ngrok): ${publicLink}`);
+                print("Bagikan link ini ke user: dipakai untuk login panel dan sebagai alamat di hub_user.js.\n");
+                clearInterval(announceTimer);
+            }
+        } catch {
+            // Agent API belum siap; coba lagi pada interval berikutnya.
+        } finally {
+            checking = false;
+        }
+    }, 1000);
+
+    const stopTimer = () => clearInterval(announceTimer);
+    process.once("exit", () => { stopTimer(); if (!child.killed) child.kill(); });
+    child.on("error", err => {
+        stopTimer();
+        console.log(`[WARN] Ngrok gagal dijalankan melalui Debian: ${err.message}`);
+        console.log("[INFO] Pastikan Debian terpasang dan /usr/local/bin/ngrok tersedia.");
+    });
+    child.on("exit", (code, signal) => {
+        stopTimer();
+        if (!announced) console.log(`[WARN] Proses ngrok berhenti (code=${code}, signal=${signal || "-"}).`);
+        else console.log("[WARN] Tunnel ngrok terhenti.");
+        publicLink = "";
+    });
+    child.stdout.on("data", data => {
+        const text = String(data).trim();
+        if (text) console.log(`[ngrok] ${text}`);
+    });
+    child.stderr.on("data", data => {
+        const text = String(data).trim();
+        if (text) console.log(`[ngrok] ${text}`);
+    });
+}
+
+// ---------- PENGATURAN GLOBAL (dikirim ke semua HP user) ----------
+const FITUR_DEFAULT = { notif: true, rejoin: true, press: true, antiAfk: false };
+
+function settingsHub() {
+    const s = load().settings || {};
+    return { v: s.v || 1, server: s.server || null, features: { ...FITUR_DEFAULT, ...(s.features || {}) } };
+}
+
+function ubahSettings(fn) {
+    const cfg = load();
+    const s = cfg.settings ||= { v: 1, server: null, features: {} };
+    fn(s);
+    s.v = (s.v || 1) + 1; // HP user menerapkan ulang jika versinya berbeda
+    save(cfg);
+}
+
+function setServer({ value }) {
+    let text = String(value || "").trim();
+    if (/^(www\.)?roblox\.com\//i.test(text)) text = "https://" + text;
+    let type = "private";
+    let link = parseServerLink(text);
+    if (!link) {
+        const id = text.match(/^(\d+)$/)?.[1]
+            || text.match(/^https:\/\/(?:www\.|web\.)?roblox\.com\/(?:[a-z-]+\/)?games\/(\d+)/i)?.[1];
+        if (!id) throw new Error("Isi Place ID, link game, atau link private server.");
+        type = "public";
+        link = `https://www.roblox.com/games/start?placeId=${id}`;
+    }
+    ubahSettings(s => { s.server = { type, link }; });
+    return `Server ${type} disimpan dan dikirim ke semua HP user.`;
+}
+
+function setFitur({ name, value }) {
+    if (!(name in FITUR_DEFAULT)) throw new Error("Fitur tidak dikenal.");
+    ubahSettings(s => { s.features = { ...s.features, [name]: !!value }; });
+    return `Fitur ${name} ${value ? "aktif" : "dimatikan"}.`;
+}
+
+// ---------- NOTIF DISCORD ----------
+// Webhook hanya ada di admin. HP user mengirim kejadian lewat admin.
+async function kirimNotif(text, force = false) {
+    const url = load().webhook;
+    if (!url) return false;
+    if (!force && !settingsHub().features.notif) return false;
+    try {
+        const res = await fetch(url, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ content: text }),
+            signal: AbortSignal.timeout(10000)
+        });
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        return true;
+    } catch (e) {
+        console.log("[WARN] Notif gagal: " + e.message);
+        return false;
+    }
+}
+
+async function setWebhook(value) {
+    const url = String(value || "").trim();
+    if (url && !/^https:\/\/(ptb\.|canary\.)?discord(app)?\.com\/api\/webhooks\/\d+\/[\w-]+$/.test(url)) {
+        throw new Error("Itu bukan link webhook Discord.");
+    }
+    const cfg = load();
+    cfg.webhook = url;
+    save(cfg);
+    if (!url) return "Webhook dihapus.";
+    const off = settingsHub().features.notif ? "" : " (toggle Notifikasi masih mati)";
+    return ((await kirimNotif("✅ Notif Roblox Hub aktif.", true)) ? "Webhook tersimpan, cek Discord." : "Disimpan, tapi tes gagal.") + off;
+}
+
+async function aksiHub(nama, body) {
+    if (nama === "server") return setServer(body);
+    if (nama === "webhook") return await setWebhook(body.value);
+    if (nama === "fitur") return setFitur(body);
+    throw new Error("Aksi tidak dikenal.");
+}
+
+// ---------- HP USER ----------
+// HP user melapor lewat login; disimpan di memori saja. Setiap HP milik satu user.
+const agents = new Map();
+const online = a => a && Date.now() - a.seen < 15000;
+let nomor = 0;
+
+function lapor(me, { id, name, state, results, events, v }) {
+    if (!/^\w+$/.test(id || "")) throw new Error("ID tidak valid.");
+    let a = agents.get(id);
+    if (a && a.owner !== me.username) throw new Error("ID perangkat ini dipakai user lain.");
+    if (!a) { a = { queue: [], waiting: new Map(), owner: me.username }; agents.set(id, a); }
+    Object.assign(a, { name: String(name || "HP").slice(0, 30), state, seen: Date.now() });
+    for (const r of results || []) a.waiting.get(r.n)?.(r);
+    for (const e of (events || []).slice(0, 20)) {
+        kirimNotif(`[${a.name} | ${a.owner}] ${String(e.text || "").slice(0, 300)}`);
+    }
+    const st = settingsHub();
+    return { commands: a.queue.splice(0), settings: v !== st.v ? st : undefined };
+}
+
+function perintah(a, cmd, body) {
+    if (!online(a)) throw new Error("HP itu sedang offline.");
+    const n = ++nomor;
+    return new Promise((resolve, reject) => {
+        const selesai = () => {
+            clearTimeout(timer);
+            a.waiting.delete(n);
+            a.queue = a.queue.filter(c => c.n !== n);
+        };
+        const timer = setTimeout(() => { selesai(); reject(new Error(`${a.name} belum menjawab, cek lagi statusnya.`)); }, 90000);
+        a.waiting.set(n, r => { selesai(); r.ok ? resolve({ message: r.message }) : reject(new Error(r.message)); });
+        a.queue.push({ n, cmd, body });
+    });
+}
+
+// ---------- CEK & PASANG DEPENDENSI ----------
+const ada = cmd => {
+    try { execFileSync("sh", ["-c", "command -v " + cmd], { stdio: "pipe" }); return true; }
+    catch { return false; }
+};
+
+function cekDependensi() {
+    if (Number(process.versions.node.split(".")[0]) < 18) {
+        print("[!] Node 18+ diperlukan. Jalankan: pkg install nodejs");
+        process.exit(1);
+    }
+    if (process.env.NO_TUNNEL === "1" || process.env.SKIP_DEPS === "1") return;
+
+    const env = { ...process.env, DEBIAN_FRONTEND: "noninteractive" };
+    if (!ada("proot-distro")) {
+        print("[*] Memasang proot-distro...");
+        try { execFileSync("pkg", ["install", "-y", "proot-distro"], { stdio: "inherit", env }); }
+        catch { print("[!] Gagal memasang proot-distro. Jalankan manual: pkg install proot-distro"); return; }
+    }
+    const debian = (...cmd) => execFileSync("proot-distro", ["login", "debian", "--", ...cmd], { stdio: "pipe" });
+    try { debian("true"); }
+    catch {
+        print("[*] Memasang Debian (proot-distro). Ini bisa memakan waktu beberapa menit...");
+        try { execFileSync("proot-distro", ["install", "debian"], { stdio: "inherit" }); }
+        catch { print("[!] Gagal memasang Debian. Jalankan manual: proot-distro install debian"); return; }
+    }
+    try { debian("sh", "-c", "command -v ngrok || test -x /usr/local/bin/ngrok"); }
+    catch {
+        print("[!] ngrok belum ada di Debian. Pasang sekali, lalu jalankan ulang:");
+        print("    proot-distro login debian");
+        print("    (pasang ngrok dari ngrok.com/download, lalu: ngrok config add-authtoken TOKEN_KAMU)");
+        print("    Panel tetap jalan di http://localhost:" + PORT + "/ tapi belum bisa diakses dari luar.");
+    }
+}
+
+// ---------- MULAI ----------
+// Admin pertama dibuat otomatis dengan password acak yang tampil di console.
+//   node hub_admin.js              -> jalankan panel dan tampilkan link
+//   node hub_admin.js reset [nama] -> buat password admin baru lalu keluar
+function siapkanAdmin(paksa, namaDipilih) {
+    const admins = (load().users || []).filter(u => u.role === "admin");
+    if (admins.length && !paksa) return;
+    const nama = namaDipilih || admins[0]?.username || "admin";
+    const pw = crypto.randomBytes(6).toString("base64url");
+    setAdmin(nama, pw);
+    print("\n=====================================");
+    print(paksa ? " PASSWORD ADMIN BARU" : " AKUN ADMIN DIBUAT");
+    print(" Username : " + nama);
+    print(" Password : " + pw);
+    print(" Ganti lewat panel (Ganti password) setelah login.");
+    print("=====================================\n");
+}
+
+function mulai() {
+    if (process.argv[2] === "reset") { siapkanAdmin(true, process.argv[3]); process.exit(0); }
+    cekDependensi();
+    siapkanAdmin(false);
+    utama();
+}
+// ---------- HALAMAN ----------
+const PAGE = `<!doctype html><html lang="id"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Roblox Hub</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Outfit:wght@400;500;700&display=swap">
+<style>
+:root{color-scheme:light dark;--bg:#eef1f8;--card:#fff;--text:#172038;--dim:#66708c;--line:#d8deec;--accent:#4a5cf0;--ok:#0f9f6e;--warn:#b87400;--bad:#d63b55}
+@media(prefers-color-scheme:dark){:root{--bg:#10162a;--card:#19213a;--text:#e8ecf8;--dim:#98a3c3;--line:#2c3658;--accent:#7c8bff;--ok:#3ddc9a;--warn:#ffc04d;--bad:#ff7187}}
+*{box-sizing:border-box}
+body{font:15px/1.5 Outfit,system-ui,sans-serif;background:var(--bg);color:var(--text);max-width:860px;margin:auto;padding:20px 16px 80px}
+h1{font-size:26px;margin:0}h2{font-size:17px;margin:0}
+input,textarea,button,select{font:inherit;color:inherit;border-radius:10px;border:1px solid var(--line);padding:10px 14px}
+input,textarea,select{width:100%;background:var(--bg);margin:6px 0}
+button{background:var(--card);cursor:pointer;font-weight:500}button:hover{border-color:var(--accent)}
+button:disabled{opacity:.5;cursor:default}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.primary{background:var(--accent);border-color:var(--accent);color:var(--bg)}
+.danger{color:var(--bad)}
+.hidden{display:none!important}
+.tabhide{display:none!important}
+.bar{display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap;margin-bottom:14px}
+.who{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.who button{padding:6px 12px;font-size:14px}
+.tabs{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px}
+.tabs button.on{background:var(--accent);border-color:var(--accent);color:var(--bg)}
+#devs{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px}
+.phone{text-align:left;border-radius:18px;padding:12px;border-width:2px}
+.phone.on{border-color:var(--accent)}
+.phone b,.phone small{display:block}small,.dim{color:var(--dim)}
+.screen{display:grid;grid-template-columns:repeat(var(--cols),1fr);gap:3px;height:74px;margin:10px 0 0;padding:5px;background:var(--bg);border-radius:10px}
+.screen i{border-radius:3px;background:var(--line)}
+.ok{--c:var(--ok)}.warn{--c:var(--warn)}.bad{--c:var(--bad)}
+.screen i.ok,.screen i.warn,.screen i.bad{background:var(--c)}
+section,details{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:16px;margin-top:14px}
+summary{cursor:pointer;font-weight:500}
+.acc{display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:10px 0;border-top:1px solid var(--line)}
+.acc div{flex:1;min-width:140px}
+.badge{color:var(--c,var(--dim));border:1px solid;border-radius:99px;padding:2px 10px;font-size:13px}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:240px;overflow:auto;font-size:12px;color:var(--dim)}
+.tg{display:flex;gap:10px;align-items:center;justify-content:space-between;padding:10px 0;border-top:1px solid var(--line);cursor:pointer}
+.tg-control{display:flex;align-items:center;gap:10px;min-width:78px;justify-content:flex-end}.tg-status{font-weight:700;letter-spacing:.04em;min-width:28px;text-align:right}.tg input{-webkit-appearance:none;appearance:none;width:46px;height:26px;margin:0;padding:0;flex:none;border-radius:99px;border:1px solid var(--line);background:var(--bg);position:relative;cursor:pointer;transition:.2s}
+.tg input::after{content:"";position:absolute;top:2px;left:2px;width:20px;height:20px;border-radius:50%;background:var(--dim);transition:.2s}
+.tg input:checked{background:var(--accent);border-color:var(--accent)}
+.tg input:checked::after{left:22px;background:var(--bg)}
+.center{max-width:380px;margin:12vh auto 0}
+.center form>*{width:100%}
+#msg{position:fixed;left:16px;right:16px;bottom:16px;max-width:600px;margin:auto;padding:12px 16px;border-radius:12px;background:var(--text);color:var(--bg)}
+#msg:empty{display:none}
+</style>
+
+<div id="login" class="hidden"><section class="center">
+<h1>Roblox Hub</h1><p class="dim">Masuk untuk melanjutkan.</p>
+<form onsubmit="return masuk(event)">
+<input id="lu" placeholder="Username" autocomplete="username" required>
+<input id="lp" type="password" placeholder="Password" autocomplete="current-password" required>
+<button class="primary" id="lb">Masuk</button>
+</form></section></div>
+
+<div id="app" class="hidden">
+<div class="bar"><div><h1>Roblox Hub</h1>
+<div class="who"><span class="dim" id="who"></span><button onclick="gantiPw()">Ganti password</button><button onclick="keluar()">Keluar</button></div></div>
+<div><button class="primary" onclick="all('start')">Mulai semua</button> <button onclick="all('stop')">Stop semua</button></div></div>
+<div class="tabs adm" id="tabs">
+<button data-t="perangkat" onclick="tab('perangkat')">Perangkat</button>
+<button data-t="server" onclick="tab('server')">Server dan fitur</button>
+<button data-t="user" onclick="tab('user')">User</button>
+<button data-t="log" onclick="tab('log')">Log</button></div>
+
+<div data-tab="perangkat">
+<div id="devs"></div>
+<section><div class="bar"><div><h2 id="title"></h2><span class="dim" id="info"></span></div>
+<div><button class="primary" onclick="send('start')">Mulai</button> <button onclick="send('stop')">Stop</button> <button class="danger" id="del" hidden onclick="hapusHp()">Hapus HP</button></div></div>
+<div id="list"></div></section>
+<details><summary>Tambah akun Roblox ke HP ini</summary><textarea id="cookies" rows="5" placeholder="username1:password1:cookie1&#10;username2:password2:cookie2" style="-webkit-text-security:disc"></textarea>
+<button class="primary" onclick="send('accounts',{text:$('cookies').value})">Tambah akun</button></details>
+</div>
+
+<div data-tab="server">
+<details open><summary>Fitur (berlaku untuk semua HP user)</summary><div id="fitur"></div></details>
+<details open><summary>Server dan notif Discord</summary>
+<p class="dim" id="srv"></p>
+<input id="value" placeholder="Place ID, link game, atau link private server"><button onclick="send('server',{value:$('value').value},'')">Simpan server</button>
+<p class="dim" id="hooksts"></p>
+<input id="hook" type="password" placeholder="Link webhook (kosongkan untuk mematikan)"><button onclick="send('webhook',{value:$('hook').value},'')">Simpan notif</button></details>
+</div>
+
+<div data-tab="user">
+<section><h2>Daftarkan user baru</h2>
+<p class="dim">User tidak bisa mendaftar sendiri. Hanya admin yang membuat akun login, lalu kasih username dan passwordnya ke orangnya.</p>
+<input id="nu" placeholder="Username (3-20 karakter)" autocomplete="off">
+<input id="np" type="password" placeholder="Password (min 6 karakter)" autocomplete="new-password">
+<select id="nr"><option value="user">User</option><option value="admin">Admin</option></select>
+<button class="primary" onclick="tambahUser()">Daftarkan user</button></section>
+<section><h2>Daftar user</h2><div id="users"></div></section>
+</div>
+
+<div data-tab="log"><section><h2>Log HP terpilih</h2><pre id="log"></pre></section></div>
+</div>
+<div id="msg" role="status" onclick="this.textContent=''" ></div>
+<script>
+const $ = id => document.getElementById(id);
+let me = null, devices = [], selected = "";
+const path = (id, name) => "/api/" + (id ? "d/" + id + "/" : "") + name;
+const PERLU_HP = ["start", "stop", "accounts", "remove", "rejoin"];
+async function call(url, body) {
+  const opt = body ? {method:"POST", headers:{"x-hub":"1"}, body:JSON.stringify(body)} : {};
+  const r = await fetch(url, opt);
+  const d = await r.json();
+  if (r.status === 401) { tampilLogin(); throw Object.assign(new Error(d.message), {auth:true}); }
+  if (!r.ok) throw new Error(d.message);
+  return d;
+}
+function tampilLogin() {
+  me = null;
+  $("app").classList.add("hidden");
+  $("login").classList.remove("hidden");
+}
+let tabAktif = "perangkat";
+function tab(t) { tabAktif = t; terapkanTab(); }
+function terapkanTab() {
+  const admin = me && me.role === "admin";
+  // user biasa selalu melihat HP dan log miliknya, tanpa tab
+  for (const e of document.querySelectorAll("[data-tab]")) {
+    const t = e.dataset.tab;
+    e.classList.toggle("tabhide", admin ? t !== tabAktif : (t !== "perangkat" && t !== "log"));
+  }
+  for (const b of document.querySelectorAll("#tabs button")) b.classList.toggle("on", b.dataset.t === tabAktif);
+}
+function tampilApp() {
+  $("login").classList.add("hidden");
+  $("app").classList.remove("hidden");
+  $("who").textContent = me.username + " (" + (me.role === "admin" ? "admin" : "user") + ")";
+  for (const e of document.querySelectorAll(".adm")) e.classList.toggle("hidden", me.role !== "admin");
+  selected = "";
+  tabAktif = "perangkat";
+  terapkanTab();
+  refresh();
+}
+async function masuk(ev) {
+  ev.preventDefault();
+  $("lb").disabled = true;
+  try {
+    const d = await call("/api/login", {username: $("lu").value.trim(), password: $("lp").value});
+    $("lp").value = "";
+    me = d.user;
+    tampilApp();
+  } catch (e) { $("msg").textContent = e.message; }
+  $("lb").disabled = false;
+  return false;
+}
+async function keluar() {
+  try { await call("/api/logout", {}); } catch {}
+  tampilLogin();
+}
+async function gantiPw() {
+  const lama = prompt("Password lama:");
+  if (lama === null) return;
+  const baru = prompt("Password baru (min 6 karakter):");
+  if (baru === null) return;
+  send("password", {old: lama, password: baru}, "");
+}
+async function send(name, body, id = selected) {
+  if (PERLU_HP.includes(name) && !id) { $("msg").textContent = "Pilih HP dulu."; return; }
+  $("msg").textContent = "Memproses...";
+  try {
+    $("msg").textContent = (await call(path(id, name), body || {})).message;
+    if (name === "accounts") $("cookies").value = "";
+  } catch (e) { if (!e.auth) $("msg").textContent = e.message; }
+  refresh();
+}
+async function all(name) {
+  const target = devices.filter(v => v.online);
+  if (!target.length) { $("msg").textContent = "Belum ada HP yang online."; return; }
+  $("msg").textContent = "Memproses...";
+  const hasil = await Promise.all(target.map(async v => {
+    try { return v.name + ": " + (await call(path(v.id, name), {})).message; }
+    catch (e) { return v.name + ": " + e.message; }
+  }));
+  $("msg").textContent = hasil.join(" | ");
+  refresh();
+}
+const el = (tag, cls, text) => {
+  const e = document.createElement(tag);
+  e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+};
+const FITUR_UI = {
+  notif: ["Notifikasi", "Kirim pesan ke Discord saat ada masalah"],
+  rejoin: ["Rejoin otomatis", "Buka ulang Roblox jika 50 detik di luar game"],
+  press: ["Auto press captcha", "Tahan tombol Press and hold otomatis"],
+  antiAfk: ["Anti AFK", "Double click setiap client tiap 5 menit"]
+};
+const warna = st => st === "In game" ? "ok" : st === "Perlu dicek" ? "bad" : st === "Berhenti" || st === "Menunggu" ? "" : "warn";
+function hapusHp() {
+  const v = devices.find(v => v.id === selected);
+  if (v && confirm("Hapus " + v.name + " dari daftar?")) send("device-remove", {id: v.id}, "");
+}
+function pick(id) {
+  selected = id;
+  for (const f of ["cookies"]) $(f).value = "";
+  $("list").replaceChildren();
+  $("log").textContent = $("info").textContent = "";
+  refresh();
+}
+async function tambahUser() {
+  await send("user-add", {username: $("nu").value.trim(), password: $("np").value, role: $("nr").value}, "");
+  if ($("msg").textContent.indexOf("dibuat") > -1) { $("nu").value = ""; $("np").value = ""; }
+}
+function renderUsers(list) {
+  $("users").replaceChildren(...list.map(u => {
+    const row = el("div", "acc"), info = el("div", "");
+    info.append(el("b", "", u.username), el("br", ""), el("small", "", u.hp + " HP tersambung"));
+    const pw = el("button", "", "Reset password");
+    pw.onclick = () => { const p = prompt("Password baru untuk " + u.username + " (min 6 karakter):"); if (p !== null) send("user-password", {username: u.username, password: p}, ""); };
+    const del = el("button", "danger", "Hapus");
+    del.disabled = u.username === me.username;
+    del.onclick = () => { if (confirm("Hapus user " + u.username + "? HP-nya akan terputus.")) send("user-remove", {username: u.username}, ""); };
+    row.append(info, el("span", "badge " + (u.role === "admin" ? "warn" : ""), u.role), pw, del);
+    return row;
+  }));
+}
+function renderSettings(s) {
+  $("srv").textContent = "Server saat ini: " + s.server;
+  $("hooksts").textContent = "Webhook Discord: " + (s.webhook ? "sudah diatur" : "belum diatur");
+  $("fitur").replaceChildren(...Object.entries(FITUR_UI).map(([k, [judul, ket]]) => {
+    const row = el("label", "tg"), teks = el("div", "");
+    teks.append(el("b", "", judul), el("br", ""), el("small", "", ket));
+    const kontrol = el("div", "tg-control");
+    const status = el("small", "tg-status", "");
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.checked = !!s.features[k];
+    const updateStatus = () => {
+      status.textContent = cb.checked ? "ON" : "OFF";
+      status.style.color = cb.checked ? "var(--ok)" : "var(--dim)";
+    };
+    updateStatus();
+    cb.onchange = () => {
+      updateStatus();
+      cb.disabled = true;
+      send("fitur", {name: k, value: cb.checked}, "").finally(() => { cb.disabled = false; });
+    };
+    kontrol.append(status, cb);
+    row.append(teks, kontrol);
+    return row;
+  }));
+}
+let loading = false, again = false;
+async function refresh() {
+  if (!me) return;
+  if (loading) { again = true; return; }
+  loading = true;
+  const admin = me.role === "admin";
+  try {
+    devices = await call("/api/devices");
+    if (admin) {
+      call("/api/users").then(d => renderUsers(d.users)).catch(() => {});
+      call("/api/settings").then(renderSettings).catch(() => {});
+    }
+    if (!devices.some(v => v.id === selected)) selected = devices[0] ? devices[0].id : "";
+    const states = await Promise.all(devices.map(v => call(path(v.id, "state")).catch(e => { if (e.auth) throw e; return null; })));
+    $("devs").replaceChildren(...devices.map((v, i) => {
+      const s = states[i], tile = el("button", "phone" + (v.id === selected ? " on" : ""));
+      tile.onclick = () => pick(v.id);
+      tile.setAttribute("aria-pressed", v.id === selected);
+      // layar mini: susunan kotaknya sama dengan grid jendela Roblox
+      const screen = el("span", "screen"), accs = s ? s.accounts : [];
+      screen.style.setProperty("--cols", Math.ceil(Math.sqrt(accs.length || 1)));
+      screen.append(...accs.map(a => el("i", warna(a.status))));
+      const ringkas = !s ? "Offline" : (s.running ? "Berjalan, " : "Berhenti, ") + accs.filter(a => a.status === "In game").length + "/" + accs.length + " in game";
+      tile.append(el("b", "", v.name), el("small", "", admin ? "Milik " + v.owner : ""), el("small", s ? "" : "danger", ringkas), screen);
+      return tile;
+    }));
+    const i = devices.findIndex(v => v.id === selected), d = states[i];
+    $("title").textContent = i < 0 ? "Perangkat" : devices[i].name;
+    $("del").hidden = i < 0;
+    if (i < 0) {
+      $("list").replaceChildren(el("p", "dim", admin
+        ? "Belum ada HP yang tersambung. Minta user menjalankan hub_user.js di HP mereka."
+        : "Belum ada HP yang tersambung. Jalankan hub_user.js di HP kamu dan login dengan akun ini."));
+      $("log").textContent = $("info").textContent = "";
+      throw 0;
+    }
+    if (!d) { $("list").replaceChildren(); $("log").textContent = ""; $("info").textContent = "HP offline."; throw 0; }
+    const fmtRam = mb => mb == null ? "Tidak tersedia" : mb.toLocaleString("id-ID") + " MB";
+    $("info").textContent = (d.running ? "Berjalan" : "Berhenti") + " | Server: " + d.server
+      + " | RAM device: " + fmtRam(d.ram?.usedMb) + " terpakai / "
+      + fmtRam(d.ram?.availableMb) + " tersedia / " + fmtRam(d.ram?.totalMb) + " total";
+    $("list").replaceChildren(...d.accounts.map(a => {
+      const row = el("div", "acc"), info = el("div", "");
+      info.append(el("b", "", a.name), el("br", ""), el("small", "",
+        "RAM client: " + (a.ramMb == null ? "Tidak tersedia" : a.ramMb.toLocaleString("id-ID") + " MB")
+        + " | Rejoin " + a.rejoins
+        + (a.checked === null ? ", belum dicek" : ", dicek " + a.checked + " dtk lalu")));
+      const rejoin = el("button", "", "Rejoin");
+      rejoin.disabled = !d.running;
+      rejoin.onclick = () => send("rejoin", {userId: a.id});
+      const del = el("button", "danger", "Hapus");
+      del.onclick = () => { if (confirm("Hapus " + a.name + "?")) send("remove", {userId: a.id}); };
+      row.append(info, el("span", "badge " + warna(a.status), a.status), rejoin, del);
+      return row;
+    }));
+    if (!d.accounts.length) $("list").append(el("p", "dim", "Belum ada akun. Buka Tambah akun Roblox untuk mengisinya."));
+    $("log").textContent = d.logs.join("\\n");
+  } catch (e) { if (!(e && e.auth) && e !== 0) $("info").textContent = "Tidak tersambung."; }
+  loading = false;
+  if (again) { again = false; refresh(); }
+}
+async function boot() {
+  try { me = (await call("/api/me")).user; tampilApp(); }
+  catch (e) { if (!e.auth) tampilLogin(); }
+}
+boot(); setInterval(refresh, 5000);
+</script>`;
+
+// ---------- SERVER ----------
+async function bacaBody(req) {
+    let raw = "";
+    for await (const chunk of req) {
+        raw += chunk;
+        if (raw.length > 100000) throw new Error("Data terlalu besar.");
+    }
+    return JSON.parse(raw || "{}");
+}
+
+const KOMANDO_HP = "state|start|stop|accounts|remove|rejoin";
+
+function utama() {
+require("http").createServer(async (req, res) => {
+    const url = new URL(req.url, "http://x");
+    const ip = String(req.headers["x-forwarded-for"] || req.socket.remoteAddress || "").split(",")[0].trim();
+    const reply = (code, data, extra = {}) => {
+        res.writeHead(code, { "Content-Type": "application/json", "Cache-Control": "no-store", ...extra });
+        res.end(JSON.stringify(data));
+    };
+    if (req.method === "GET" && url.pathname === "/") {
+        res.writeHead(200, {
+            "Content-Type": "text/html; charset=utf-8",
+            "Referrer-Policy": "no-referrer",
+            "Cache-Control": "no-store"
+        });
+        return res.end(PAGE);
+    }
+    try {
+        // header kustom ini tidak bisa dikirim lintas situs tanpa izin, jadi menahan CSRF
+        if (req.method === "POST" && req.headers["x-hub"] !== "1") return reply(403, { message: "Permintaan ditolak." });
+        const body = await bacaBody(req);
+
+        if (url.pathname === "/api/login") {
+            const { token, user } = login(String(body.username || ""), String(body.password || ""), ip);
+            const secure = req.headers["x-forwarded-proto"] === "https" ? "; Secure" : "";
+            return reply(200, { user }, {
+                "Set-Cookie": `sid=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_TTL / 1000}${secure}`
+            });
+        }
+
+        const sesi = sesiDari(req);
+        if (!sesi) return reply(401, { message: "Belum login." });
+        const { me, token } = sesi;
+        const admin = me.role === "admin";
+
+        if (url.pathname === "/api/me") return reply(200, { user: me });
+        if (url.pathname === "/api/logout") {
+            sessions.delete(token);
+            return reply(200, { message: "Keluar." }, { "Set-Cookie": "sid=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0" });
+        }
+
+        // HP user melapor memakai login user (admin juga boleh menjalankan hub_user.js)
+        if (url.pathname === "/api/agent") return reply(200, lapor(me, body));
+
+        if (url.pathname === "/api/devices") {
+            return reply(200, [...agents]
+                .filter(([, a]) => admin || a.owner === me.username)
+                .map(([id, a]) => ({ id, name: a.name, owner: a.owner, online: online(a) })));
+        }
+
+        // /api/d/<id>/<perintah>: admin ke semua HP, user hanya ke HP miliknya
+        const m = url.pathname.match(new RegExp("^/api/d/(\\w+)/(" + KOMANDO_HP + ")$"));
+        if (m) {
+            const dev = agents.get(m[1]);
+            if (!dev) throw new Error("HP tidak ditemukan.");
+            if (!admin && dev.owner !== me.username) return reply(403, { message: "Itu bukan HP kamu." });
+            if (m[2] === "state") {
+                if (!online(dev)) throw new Error("Offline");
+                return reply(200, dev.state);
+            }
+            return reply(200, await perintah(dev, m[2], body));
+        }
+
+        const nama = url.pathname.slice(5);
+        if (nama === "device-remove") {
+            const dev = agents.get(String(body.id));
+            if (!dev) throw new Error("HP tidak ditemukan.");
+            if (!admin && dev.owner !== me.username) return reply(403, { message: "Itu bukan HP kamu." });
+            agents.delete(String(body.id));
+            return reply(200, { message: "HP dihapus dari daftar." });
+        }
+        if (nama === "settings") {
+            if (!admin) return reply(403, { message: "Hanya admin." });
+            const st = settingsHub();
+            return reply(200, { server: st.server?.type || "belum diisi", features: st.features, webhook: !!load().webhook });
+        }
+        if (["server", "webhook", "fitur"].includes(nama)) {
+            if (!admin) return reply(403, { message: "Hanya admin yang bisa melakukan ini." });
+            return reply(200, { message: await aksiHub(nama, body) });
+        }
+        if (["users", "user-add", "user-remove", "user-password", "password"].includes(nama)) {
+            return reply(200, kelolaUser(nama, body, me, token));
+        }
+        throw new Error("Aksi tidak dikenal.");
+    } catch (e) {
+        reply(e.status || 400, { message: e.message });
+    }
+}).on("error", e => { print("[!] Panel gagal: " + e.message); process.exit(1); })
+  .listen(PORT, "127.0.0.1", () => {
+      print(`Panel: http://localhost:${PORT}/`);
+      if (process.env.NO_TUNNEL !== "1") tunnel();
+  });
+}
+
+mulai();
