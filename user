@@ -86,31 +86,30 @@ async function inGame(acc) {
 
 // ---------- AKUN MANUAL (tanpa cookie, hanya username) ----------
 // Akun dibuat dengan login manual di aplikasi Roblox clone. Tidak butuh cookie.
-// 1) Coba API presence publik memakai userId (tanpa cookie).
-// 2) Kalau Roblox menolak (perlu login), pakai cadangan: aplikasi aktif selama prosesnya berjalan.
-let presenceButuhLogin = false;
+// Status dibaca dari API presence Roblox memakai userId, bukan dari proses aplikasi,
+// jadi layar login atau menu utama tidak dianggap "di dalam game".
+// Jika API menolak (butuh login) atau gagal, hasilnya null = tidak diketahui, tidak pernah dianggap in game.
+let presenceWarnAt = 0;
 async function inGameManual(acc) {
-    if (!presenceButuhLogin) {
-        try {
-            const res = await fetch("https://presence.roblox.com/v1/presence/users", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ userIds: [acc.userId] }),
-                signal: AbortSignal.timeout(10000)
-            });
-            if (res.ok) {
-                const p = (await res.json()).userPresences?.[0];
-                if (p) return p.userPresenceType === 2;
-            } else if (res.status === 401 || res.status === 403) {
-                presenceButuhLogin = true;
-                console.log("[i] Roblox meminta login untuk cek status, beralih ke cek proses aplikasi.");
-            }
-        } catch (e) { /* jaringan bermasalah: pakai cadangan di bawah */ }
-    }
     try {
-        return su(`pidof ${acc.package} || true`).length > 0;
+        const res = await fetch("https://presence.roblox.com/v1/presence/users", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ userIds: [acc.userId] }),
+            signal: AbortSignal.timeout(10000)
+        });
+        if (!res.ok) {
+            if (Date.now() - presenceWarnAt > 60000) {
+                presenceWarnAt = Date.now();
+                console.log(`[${acc.username}] API presence Roblox menjawab HTTP ${res.status}` +
+                    (res.status === 401 || res.status === 403 ? " (butuh login), status akun manual tidak bisa dicek." : "."));
+            }
+            return null;
+        }
+        const p = (await res.json()).userPresences?.[0];
+        return p ? p.userPresenceType === 2 : null;
     } catch (e) {
-        console.log(`[${acc.username}] Gagal cek proses: ${e.message}`);
+        console.log(`[${acc.username}] Gagal cek status: ${e.message}`);
         return null;
     }
 }
