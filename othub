@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// ROBLOX HUB V4 1806 + AUTO PRESS CAPTCHA - panel web (diatur dari PC) (Termux + root, Node 18+)
+// ROBLOX HUB V4 1806 + AUTO PRESS CAPTCaHA - panel web (diatur dari PC) (Termux + root, Node 18+)
 
 const fs = require("fs");
 const path = require("path");
@@ -842,7 +842,32 @@ function stop() {
 
 // ---------- AKSI DARI PANEL ----------
 
-async function addAccounts(text) {
+async function loginWithPassword(username, password) {
+    const headers = { "Content-Type": "application/json" };
+    const body = { ctype: "Username", cvalue: username, password };
+    let res = await fetch("https://auth.roblox.com/v2/login", {
+        method: "POST", headers, body: JSON.stringify(body),
+        signal: AbortSignal.timeout(15000)
+    });
+    const csrf = res.headers.get("x-csrf-token");
+    if (res.status === 403 && csrf) {
+        headers["x-csrf-token"] = csrf;
+        res = await fetch("https://auth.roblox.com/v2/login", {
+            method: "POST", headers, body: JSON.stringify(body),
+            signal: AbortSignal.timeout(15000)
+        });
+    }
+    const data = await res.json().catch(() => ({}));
+    const cookies = res.headers.getSetCookie?.() || [];
+    const header = cookies.find(v => /^\\.ROBLOSECURITY=/i.test(v));
+    const cookie = header?.match(/^\\.ROBLOSECURITY=([^;]+)/i)?.[1];
+    if (res.ok && cookie) return cookie;
+    if (data.errors?.length) throw new Error(data.errors.map(e => e.message).join("; "));
+    if (res.status === 403) throw new Error("Login ditolak atau memerlukan verifikasi keamanan Roblox (CAPTCHA/2FA).");
+    throw new Error(`Login gagal (HTTP ${res.status}). Roblox tidak memberikan session cookie.`);
+}
+
+async function addAccounts(text, mode = "cookie") {
     const lines = String(text)
         .split(/\r?\n/)
         .map(l => l.trim())
@@ -850,27 +875,11 @@ async function addAccounts(text) {
 
     if (!lines.length) throw new Error("Paste data akun dulu.");
 
+    if (!["cookie", "password"].includes(mode)) throw new Error("Mode login tidak valid.");
     const parsed = lines.map((line, i) => {
         const first = line.indexOf(":");
-        const second = line.indexOf(":", first + 1);
-
-        if (first < 1 || second < 0 || second === line.length - 1) {
-            throw new Error(
-                `Format baris ${i + 1} salah. Gunakan username:password:cookie`
-            );
-        }
-
-        const username = line.slice(0, first).trim();
-        const cookie = line.slice(second + 1)
-            .trim()
-            .replace(/^\.ROBLOSECURITY=/, "")
-            .replace(/^["']|["';]+$/g, "");
-
-        if (!username || !cookie) {
-            throw new Error(`Data baris ${i + 1} tidak lengkap.`);
-        }
-
-        return { username, cookie };
+        if (first < 1 || first === line.length - 1) throw new Error(`Format baris ${i + 1} salah.`);
+        return { username: line.slice(0, first).trim(), credential: line.slice(first + 1).trim() };
     });
 
     const cfg = load();
@@ -879,9 +888,12 @@ async function addAccounts(text) {
     // Verifikasi seluruh cookie sebelum menyimpan
 for (const [i, item] of parsed.entries()) {
     let user;
-
+    let cookie;
     try {
-        user = await whoami(item.cookie);
+        cookie = mode === "password"
+            ? await loginWithPassword(item.username, item.credential)
+            : item.credential.replace(/^\.ROBLOSECURITY=/i, "").replace(/^["']|["';]+$/g, "");
+        user = await whoami(cookie);
     } catch (e) {
         console.log(
             `[VERIFY ERROR] ${item.username}: HTTP ${e.status || "-"} | ${e.message}`
@@ -924,7 +936,7 @@ for (const [i, item] of parsed.entries()) {
         Object.assign(acc, {
             username: user.name,
             userId: user.id,
-            cookie: item.cookie,
+            cookie,
             injected: false
         });
 
@@ -944,7 +956,7 @@ for (const [i, item] of parsed.entries()) {
 
     save(cfg);
 
-    return `${changed.size} akun berhasil diproses.`;
+    return `${changed.size} akun berhasil diproses menggunakan ${mode === "password" ? "Username:Password" : "Cookie"} login.`;
 }
 
 
@@ -1075,7 +1087,7 @@ async function action(name, body) {
     if (busy) throw new Error("Masih memproses, tunggu sebentar.");
     busy = true;
     try {
-        if (name === "accounts") return await addAccounts(body.text);
+        if (name === "accounts") return await addAccounts(body.text, body.mode || "cookie");
         if (name === "server") return setServer(body);
         if (name === "remove") return removeAccount(body.userId);
         if (name === "start") {
@@ -1160,8 +1172,14 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:240px;overflow:auto;f
 <div><button class="primary" onclick="send('start')">Mulai</button> <button onclick="send('stop')">Stop</button> <button class="danger" id="del" hidden onclick="hapusHp()">Hapus HP</button></div></div>
 <div id="list"></div></section>
 <details open><summary>Fitur</summary><div id="fitur"></div></details>
-<details><summary>Tambah akun</summary><textarea id="cookies" rows="5" placeholder="username1:password1:cookie1&#10;username2:password2:cookie2" style="-webkit-text-security:disc"></textarea>
-<button class="primary" onclick="send('accounts',{text:$('cookies').value})">Tambah akun</button></details>
+<details><summary>Tambah akun</summary>
+<label for="loginMode">Mode login</label>
+<select id="loginMode" onchange="ubahModeLogin()" style="width:100%;margin:6px 0;padding:10px;border-radius:10px">
+<option value="cookie">Cookie (.ROBLOSECURITY)</option><option value="password">Username : Password</option>
+</select>
+<textarea id="cookies" rows="5" placeholder="username1:ROBLOSECURITY_COOKIE&#10;username2:ROBLOSECURITY_COOKIE" style="-webkit-text-security:disc"></textarea>
+<p class="dim" id="loginHint">Format: username:cookie — satu akun per baris.</p>
+<button class="primary" onclick="send('accounts',{text:$('cookies').value,mode:$('loginMode').value})">Tambah akun</button></details>
 <details><summary>Server dan notif Discord</summary>
 <input id="value" placeholder="Place ID, link game, atau link private server"><button onclick="send('server',{value:$('value').value})">Simpan server</button>
 <input id="hook" type="password" placeholder="Link webhook (kosongkan untuk mematikan)"><button onclick="send('webhook',{value:$('hook').value})">Simpan notif</button></details>
@@ -1177,6 +1195,15 @@ async function call(url, body) {
   const d = await r.json();
   if (!r.ok) throw new Error(d.message);
   return d;
+}
+function ubahModeLogin() {
+  const password = $("loginMode").value === "password";
+  $("cookies").placeholder = password
+    ? "username1:password1\\nusername2:password2"
+    : "username1:ROBLOSECURITY_COOKIE\\nusername2:ROBLOSECURITY_COOKIE";
+  $("loginHint").textContent = password
+    ? "Password hanya digunakan saat login dan tidak disimpan. CAPTCHA/2FA mungkin memerlukan verifikasi manual."
+    : "Format: username:cookie — satu akun per baris.";
 }
 async function send(name, body, id = selected) {
   $("msg").textContent = "Memproses...";
