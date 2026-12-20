@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// ROBLOX HUB - SCRIPT ADMIN (panel web + user + server, Termux, Node 18+)
+// ROBLOX HUB - SCRIPT ADMIdN (panel web + user + server, Termux, Node 18+)
 // Tidak menjalankan Roblox sendiri. Admin mengatur user, server, dan memantau semua HP user.
 
 const fs = require("fs");
@@ -268,11 +268,11 @@ function tunnel() {
 }
 
 // ---------- PENGATURAN PER USER (hanya berlaku untuk HP milik user itu) ----------
-const FITUR_DEFAULT = { notif: true, rejoin: true, press: true, antiAfk: false };
+const FITUR_DEFAULT = { notif: true, rejoin: true, press: true, antiAfk: false, shift: false };
 
 function settingsHub(username) {
     const s = (load().userSettings || {})[username] || {};
-    return { v: s.v || 1, server: s.server || null, features: { ...FITUR_DEFAULT, ...(s.features || {}) } };
+    return { v: s.v || 1, server: s.server || null, shift: s.shift || null, features: { ...FITUR_DEFAULT, ...(s.features || {}) } };
 }
 
 function ubahSettings(username, fn) {
@@ -324,6 +324,32 @@ function setFitur(username, { name, value }) {
     return `Fitur ${name} ${value ? "aktif" : "dimatikan"}.`;
 }
 
+// Shift: dua kelompok akun, masing-masing dengan jam mulai-selesai (mengikuti jam HP). Disimpan per user.
+function cekJam(v, nama) {
+    if (!/^([01]\d|2[0-3]):([0-5]\d)$/.test(String(v || ""))) {
+        throw new Error(nama + ": isi jam mulai dan selesai (format HH:MM, contoh 08:00).");
+    }
+    return String(v);
+}
+
+function cekShift(x, nama) {
+    x = x && typeof x === "object" ? x : {};
+    const akun = [...new Set((Array.isArray(x.accounts) ? x.accounts : []).map(Number)
+        .filter(n => Number.isSafeInteger(n) && n > 0))].slice(0, 200);
+    if (!x.start && !x.end && !akun.length) return null; // shift dikosongkan
+    const start = cekJam(x.start, nama), end = cekJam(x.end, nama);
+    if (start === end) throw new Error(nama + ": jam mulai dan selesai tidak boleh sama.");
+    if (!akun.length) throw new Error(nama + ": pilih minimal satu akun.");
+    return { start, end, accounts: akun };
+}
+
+function setShift(username, body) {
+    const s1 = cekShift(body.s1, "Shift 1"), s2 = cekShift(body.s2, "Shift 2");
+    ubahSettings(username, s => { s.shift = { s1, s2 }; });
+    const off = settingsHub(username).features.shift ? "" : " (toggle Shift akun masih mati)";
+    return "Shift disimpan dan dikirim ke HP milikmu." + off;
+}
+
 // ---------- NOTIF DISCORD ----------
 // Webhook disimpan per user. HP user mengirim kejadian lewat admin ke webhook pemiliknya.
 async function kirimNotif(username, text, force = false) {
@@ -363,6 +389,7 @@ async function aksiHub(nama, body, username) {
     if (nama === "server") return setServer(username, body);
     if (nama === "webhook") return await setWebhook(username, body.value);
     if (nama === "fitur") return setFitur(username, body);
+    if (nama === "shift") return setShift(username, body);
     throw new Error("Aksi tidak dikenal.");
 }
 
@@ -546,6 +573,17 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:240px;overflow:auto;f
 
 <div data-tab="server">
 <details open><summary>Fitur (hanya untuk HP milikmu)</summary><div id="fitur"></div></details>
+<details open><summary>Shift akun (hanya untuk HP milikmu)</summary>
+<p class="dim">Nyalakan toggle Shift akun di bagian Fitur. Akun yang jam shift-nya sudah lewat di-force close, lalu dibuka lagi saat shift-nya mulai. Akun yang tidak dipilih di shift mana pun jalan terus. Jam mengikuti jam di HP. Kosongkan semua isian untuk menghapus shift.</p>
+<div id="shiftbox" oninput="shiftDirty=true" onchange="shiftDirty=true">
+<section><h2>Shift 1</h2>
+<div style="display:flex;gap:8px;align-items:center"><input type="time" id="s1a"><span class="dim">sampai</span><input type="time" id="s1b"></div>
+<div id="s1akun"></div></section>
+<section><h2>Shift 2</h2>
+<div style="display:flex;gap:8px;align-items:center"><input type="time" id="s2a"><span class="dim">sampai</span><input type="time" id="s2b"></div>
+<div id="s2akun"></div></section>
+</div>
+<button class="primary" onclick="simpanShift()">Simpan shift</button></details>
 <details open><summary>Server (hanya untuk HP milikmu)</summary>
 <p class="dim" id="srv"></p>
 <input id="value" placeholder="Place ID, link game, atau link private server"><button onclick="send('server',{value:$('value').value},'')">Simpan server</button></details>
@@ -664,9 +702,10 @@ const FITUR_UI = {
   notif: ["Notifikasi", "Kirim pesan ke Discord saat ada masalah"],
   rejoin: ["Rejoin otomatis", "Buka ulang Roblox jika 50 detik di luar game"],
   press: ["Auto press captcha", "Tahan tombol Press and hold otomatis"],
-  antiAfk: ["Anti AFK", "Double click setiap client tiap 5 menit"]
+  antiAfk: ["Anti AFK", "Double click setiap client tiap 5 menit"],
+  shift: ["Shift akun", "Akun di luar jam shift-nya di-force close (atur jam di bagian Shift)"]
 };
-const warna = st => st === "In game" ? "ok" : st === "Perlu dicek" ? "bad" : st === "Berhenti" || st === "Menunggu" ? "" : "warn";
+const warna = st => st === "In game" ? "ok" : st === "Perlu dicek" ? "bad" : st === "Berhenti" || st === "Menunggu" || st === "Di luar shift" ? "" : "warn";
 function hapusHp() {
   const v = devices.find(v => v.id === selected);
   if (v && confirm("Hapus " + v.name + " dari daftar?")) send("device-remove", {id: v.id}, "");
@@ -697,7 +736,43 @@ function renderUsers(list) {
     return row;
   }));
 }
+const namaAkun = new Map(); // id akun -> nama, dikumpulkan dari HP milik sendiri
+let shiftDirty = false, shiftData = null;
+function renderShift() {
+  if (shiftDirty) return; // jangan timpa isian yang sedang diedit
+  const sh = shiftData || {};
+  for (const n of [1, 2]) {
+    const c = sh["s" + n] || {}, dipilih = (c.accounts || []).map(String);
+    $("s" + n + "a").value = c.start || "";
+    $("s" + n + "b").value = c.end || "";
+    const ids = [...new Set([...namaAkun.keys(), ...dipilih])];
+    $("s" + n + "akun").replaceChildren(...(ids.length ? ids.map(id => {
+      const row = el("label", "tg"), teks = el("div", ""), kontrol = el("div", "tg-control");
+      teks.append(el("b", "", namaAkun.get(id) || "Akun " + id), el("br", ""), el("small", "", namaAkun.has(id) ? "" : "HP offline / akun sudah dihapus"));
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.value = id;
+      cb.checked = dipilih.includes(id);
+      kontrol.append(cb);
+      row.append(teks, kontrol);
+      return row;
+    }) : [el("p", "dim", "Belum ada akun. Tambah akun di bagian Perangkat dulu.")]));
+  }
+}
+function ambilShift(n) {
+  return {
+    start: $("s" + n + "a").value,
+    end: $("s" + n + "b").value,
+    accounts: [...$("s" + n + "akun").querySelectorAll("input")].filter(i => i.checked).map(i => i.value)
+  };
+}
+async function simpanShift() {
+  const body = {s1: ambilShift(1), s2: ambilShift(2)};
+  await send("shift", body, "");
+  if ($("msg").textContent.indexOf("disimpan") > -1) { shiftDirty = false; shiftData = body; renderShift(); }
+}
 function renderSettings(s) {
+  shiftData = s.shift; renderShift();
   $("srv").textContent = "Server saat ini: " + s.server;
   $("hooksts").textContent = "Webhook Discord: " + (s.webhook ? "sudah diatur" : "belum diatur");
   $("fitur").replaceChildren(...Object.entries(FITUR_UI).map(([k, [judul, ket]]) => {
@@ -738,6 +813,8 @@ async function refresh() {
     call("/api/settings").then(renderSettings).catch(() => {});
     if (!devices.some(v => v.id === selected)) selected = devices[0] ? devices[0].id : "";
     const states = await Promise.all(devices.map(v => call(path(v.id, "state")).catch(e => { if (e.auth) throw e; return null; })));
+    devices.forEach((v, i) => { if (v.owner === me.username && states[i]) for (const a of states[i].accounts) namaAkun.set(String(a.id), a.name); });
+    renderShift();
     $("devs").replaceChildren(...devices.map((v, i) => {
       const s = states[i], tile = el("button", "phone" + (v.id === selected ? " on" : ""));
       tile.onclick = () => pick(v.id);
@@ -876,9 +953,9 @@ require("http").createServer(async (req, res) => {
         }
         if (nama === "settings") {
             const st = settingsHub(me.username);
-            return reply(200, { server: st.server?.type || "belum diisi", features: st.features, webhook: !!(load().userSettings || {})[me.username]?.webhook });
+            return reply(200, { server: st.server?.type || "belum diisi", features: st.features, shift: st.shift, webhook: !!(load().userSettings || {})[me.username]?.webhook });
         }
-        if (["server", "webhook", "fitur"].includes(nama)) {
+        if (["server", "webhook", "fitur", "shift"].includes(nama)) {
             // fitur, server, dan webhook milik masing-masing user, tidak memengaruhi user lain
             return reply(200, { message: await aksiHub(nama, body, me.username) });
         }
