@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// ROBLOX HUB - SCRIPT ADMINa (panel web + user + server, Termux, Node 18+)
+// ROBLOX HUB - SCRIPT ADMIN (panel web + user + server, Termux, Node 18+)
 // Tidak menjalankan Roblox sendiri. Admin mengatur user, server, dan memantau semua HP user.
 
 const fs = require("fs");
@@ -498,9 +498,10 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:240px;overflow:auto;f
 
 <div data-tab="server">
 <details open><summary>Fitur (berlaku untuk semua HP user)</summary><div id="fitur"></div></details>
-<details open class="adm"><summary>Server dan notif Discord</summary>
+<details open><summary>Server (berlaku untuk semua HP user)</summary>
 <p class="dim" id="srv"></p>
-<input id="value" placeholder="Place ID, link game, atau link private server"><button onclick="send('server',{value:$('value').value},'')">Simpan server</button>
+<input id="value" placeholder="Place ID, link game, atau link private server"><button onclick="send('server',{value:$('value').value},'')">Simpan server</button></details>
+<details open><summary>Notif Discord (berlaku untuk semua HP user)</summary>
 <p class="dim" id="hooksts"></p>
 <input id="hook" type="password" placeholder="Link webhook (kosongkan untuk mematikan)"><button onclick="send('webhook',{value:$('hook').value},'')">Simpan notif</button></details>
 </div>
@@ -822,8 +823,7 @@ require("http").createServer(async (req, res) => {
             return reply(200, { server: st.server?.type || "belum diisi", features: st.features, webhook: !!load().webhook });
         }
         if (["server", "webhook", "fitur"].includes(nama)) {
-            // fitur boleh diubah semua user yang login; server dan webhook tetap khusus admin
-            if (nama !== "fitur" && !admin) return reply(403, { message: "Hanya admin yang bisa melakukan ini." });
+            // fitur, server, dan webhook boleh diubah semua user yang login
             return reply(200, { message: await aksiHub(nama, body) });
         }
         if (["users", "user-add", "user-remove", "user-password", "password"].includes(nama)) {
