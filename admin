@@ -601,7 +601,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:240px;overflow:auto;f
 <section><div class="bar"><div><h2 id="title"></h2><span class="dim" id="info"></span></div>
 <div><button class="primary" onclick="send('start')">Mulai</button> <button onclick="send('stop')">Stop</button> <button class="danger" id="del" hidden onclick="hapusHp()">Hapus HP</button></div></div>
 <div id="list"></div></section>
-<details><summary>Tambah akun Roblox ke HP ini</summary><textarea id="cookies" rows="5" placeholder="username1:password1:cookie1&#10;username2:password2:cookie2" style="-webkit-text-security:disc"></textarea>
+<details><summary>Tambah akun Roblox ke HP ini</summary><textarea id="cookies" rows="5" placeholder="username1:password1:cookie1&#10;username2   (hanya username = akun manual, login sendiri di aplikasi)" style="-webkit-text-security:disc"></textarea>
 <button class="primary" onclick="send('accounts',{text:$('cookies').value})">Tambah akun</button></details>
 </div>
 
