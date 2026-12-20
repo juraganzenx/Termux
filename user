@@ -24,10 +24,10 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 const bersih = teks => teks.replace(/[^A-Za-z0-9]/g, "").toLowerCase();
 
 // Toggle fitur: nilainya dikirim admin dan disimpan di config.features
-const FITUR = { notif: "Notifikasi", rejoin: "Rejoin otomatis", press: "Auto press captcha", antiAfk: "Anti AFK" };
+const FITUR = { notif: "Notifikasi", rejoin: "Rejoin otomatis", press: "Auto press captcha", antiAfk: "Anti AFK", shift: "Shift akun" };
 const fitur = nama => {
     const cfg = load();
-    return nama === "antiAfk" ? cfg.features?.[nama] === true : cfg.features?.[nama] !== false;
+    return nama === "antiAfk" || nama === "shift" ? cfg.features?.[nama] === true : cfg.features?.[nama] !== false;
 };
 
 // ---------- CONFIG ----------
@@ -590,6 +590,67 @@ async function scan(accounts) {
 }
 
 
+// ---------- SHIFT ----------
+// Fitur Shift: tiap akun boleh dimasukkan ke Shift 1 / Shift 2 (jam mulai-selesai mengikuti jam HP ini).
+// Akun di luar jam shift-nya di-force close; akun yang tidak masuk shift mana pun jalan terus.
+const menit = t => {
+    const m = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(String(t || ""));
+    return m ? Number(m[1]) * 60 + Number(m[2]) : null;
+};
+
+function dalamShift(sh, now = new Date()) {
+    const a = menit(sh?.start), b = menit(sh?.end);
+    if (a === null || b === null || a === b) return false;
+    const n = now.getHours() * 60 + now.getMinutes();
+    return a < b ? n >= a && n < b : n >= a || n < b; // shift lewat tengah malam: mis. 22:00-06:00
+}
+
+function harusJalan(acc, now = new Date()) {
+    if (!fitur("shift")) return true;
+    const sh = load().shift || {};
+    const milik = [sh.s1, sh.s2].filter(x => Array.isArray(x?.accounts) && x.accounts.map(String).includes(String(acc.userId)));
+    if (!milik.length) return true; // tidak masuk shift mana pun: jalan terus
+    return milik.some(x => dalamShift(x, now));
+}
+
+// Dipanggil tiap siklus: tutup akun yang shift-nya sudah lewat, buka akun yang shift-nya mulai.
+async function terapkanShift(list, id, link) {
+    const target = list.filter(a => harusJalan(a));
+    const keluar = list.filter(a => !a.shiftOff && !target.includes(a) && !a.launching);
+    const masuk = target.filter(a => a.shiftOff);
+    if (!keluar.length && !masuk.length) return;
+
+    const ditutup = [];
+    for (const acc of keluar) {
+        try { su(`am force-stop ${acc.package}`); }
+        catch (e) { console.log(`[${acc.username}] Gagal force close: ${e.message}`); continue; }
+        acc.shiftOff = true;
+        acc.wasInGame = false;
+        acc.offlineSince = null;
+        acc.captcha = false;
+        acc.needsCheck = false;
+        setStatus(acc, "Di luar shift");
+        ditutup.push(acc.username);
+        console.log(`[${acc.username}] 🕒 Shift selesai, akun di-force close.`);
+    }
+
+    // Susun ulang grid jendela dari akun yang jalan sekarang; akun yang posisinya bergeser dibuka ulang.
+    const lama = new Map(target.map(a => [a, a.slot + "/" + a.total]));
+    target.forEach((a, i) => Object.assign(a, { slot: i, total: target.length }));
+    const dibuka = [];
+    for (const acc of target) {
+        if (id !== run) return;
+        const geser = !acc.shiftOff && lama.get(acc) !== acc.slot + "/" + acc.total;
+        if (acc.shiftOff || geser) {
+            if (acc.shiftOff) { dibuka.push(acc.username); console.log(`[${acc.username}] 🕒 Shift mulai, membuka akun.`); }
+            acc.shiftOff = false;
+            await launch(acc, link, id);
+        }
+    }
+    if (ditutup.length) await notify(`🕒 Shift selesai, ditutup: ${ditutup.join(", ")}`);
+    if (dibuka.length) await notify(`🕒 Shift mulai, dibuka: ${dibuka.join(", ")}`);
+}
+
 // ---------- MULAI / STOP ----------
 let run = 0;          // berubah setiap Mulai/Stop
 let running = false;
@@ -614,11 +675,16 @@ async function start() {
         if (!acc.injected) { acc.injected = inject(acc); save({ ...load(), accounts: cfg.accounts }); }
         if (acc.injected) list.push(acc);
     }
-    list.forEach((acc, i) => Object.assign(acc, { slot: i, total: list.length }));
     active = list;
     if (!list.length) { running = false; return console.log("[!] Tidak ada akun yang bisa dijalankan."); }
 
-    for (const acc of list) {
+    for (const acc of list) acc.shiftOff = !harusJalan(acc);
+    const awal = list.filter(a => !a.shiftOff);
+    awal.forEach((acc, i) => Object.assign(acc, { slot: i, total: awal.length }));
+    for (const acc of list) if (acc.shiftOff) setStatus(acc, "Di luar shift");
+    if (awal.length < list.length) console.log(`[Shift] ${awal.length} akun dibuka, ${list.length - awal.length} akun menunggu jam shift-nya.`);
+
+    for (const acc of awal) {
         if (id !== run) return;
         await launch(acc, cfg.server.link, id);
     }
@@ -627,20 +693,24 @@ async function start() {
     antiAfkLastAt = Date.now();
     while (id === run) {
         await sleep(CHECK_INTERVAL);
-        await scan(list);
+        await terapkanShift(list, id, cfg.server.link);
+        if (id !== run) return;
+        const jalan = list.filter(a => !a.shiftOff);
+        if (jalan.length) await scan(jalan);
 
         // Satu siklus untuk semua client setiap 5 menit.
         if (fitur("antiAfk") && Date.now() - antiAfkLastAt >= ANTI_AFK_INTERVAL) {
             antiAfkLastAt = Date.now();
-            for (const acc of list) {
+            for (const acc of jalan) {
                 if (id !== run) return;
                 try { await doubleClickClient(acc); }
                 catch (e) { console.log(`[${acc.username}] Anti AFK gagal: ${e.message}`); }
             }
         }
 
-        for (const acc of list) {
+        for (const acc of jalan) {
             if (id !== run) return;
+            if (acc.shiftOff) continue;
             const status = await inGame(acc);
             if (status === null) continue;
             acc.checked = Date.now();
@@ -783,6 +853,7 @@ async function rejoinManual(userId) {
     if (!running) throw new Error("Mulai monitoring dulu sebelum Rejoin manual.");
     const acc = active.find(a => String(a.userId) === String(userId));
     if (!acc) throw new Error("Akun tidak ditemukan atau belum aktif.");
+    if (acc.shiftOff) throw new Error(`${acc.username} sedang di luar jam shift-nya.`);
     const cfg = load();
     if (!cfg.server?.link) throw new Error("Server belum diatur. Isi Place ID atau link private server di panel (login dengan akun kamu).");
 
@@ -823,7 +894,7 @@ function state() {
         running,
         server: cfg.server?.type || "belum diisi",
         features: Object.fromEntries(Object.keys(FITUR).map(k => [
-            k, k === "antiAfk" ? cfg.features?.[k] === true : cfg.features?.[k] !== false
+            k, k === "antiAfk" || k === "shift" ? cfg.features?.[k] === true : cfg.features?.[k] !== false
         ])),
         logs,
         ram: {
@@ -945,10 +1016,11 @@ function terapkanSettings(s) {
     const cfg = load();
     cfg.server = s.server || null;
     cfg.features = s.features || {};
+    cfg.shift = s.shift || null;
     cfg.settingsV = s.v;
     save(cfg);
     settingsV = s.v;
-    console.log("[Admin] Pengaturan server dan fitur diperbarui.");
+    console.log("[Admin] Pengaturan server, fitur, dan shift diperbarui.");
 }
 
 async function loginHub(c) {
