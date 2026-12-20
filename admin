@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// ROBLOX HUB - SCRIPT ADMIdN (panel web + user + server, Termux, Node 18+)
+// ROBLOX HUB - SCRIPT ADMIN (panel web + user + server, Termux, Node 18+)
 // Tidak menjalankan Roblox sendiri. Admin mengatur user, server, dan memantau semua HP user.
 
 const fs = require("fs");
@@ -272,7 +272,7 @@ const FITUR_DEFAULT = { notif: true, rejoin: true, press: true, antiAfk: false, 
 
 function settingsHub(username) {
     const s = (load().userSettings || {})[username] || {};
-    return { v: s.v || 1, server: s.server || null, shift: s.shift || null, features: { ...FITUR_DEFAULT, ...(s.features || {}) } };
+    return { v: s.v || 1, server: s.server || null, shift: normShift(s.shift), features: { ...FITUR_DEFAULT, ...(s.features || {}) } };
 }
 
 function ubahSettings(username, fn) {
@@ -324,7 +324,15 @@ function setFitur(username, { name, value }) {
     return `Fitur ${name} ${value ? "aktif" : "dimatikan"}.`;
 }
 
-// Shift: dua kelompok akun, masing-masing dengan jam mulai-selesai (mengikuti jam HP). Disimpan per user.
+// Shift: 1-8 kelompok akun, masing-masing punya jam mulai-selesai (mengikuti jam HP). Disimpan per user.
+// Antar shift tidak boleh bertabrakan dan harus ada jeda, supaya akun lama sempat di-force close
+// sebelum akun shift berikutnya dibuka. JEDA_MIN_MENIT = jarak minimal jam selesai ke jam mulai berikutnya.
+const MAKS_SHIFT = 8;
+const JEDA_MIN_MENIT = 1;
+
+// Data lama berbentuk {s1, s2}; data baru berupa daftar shift.
+const normShift = x => Array.isArray(x) ? x : (x && typeof x === "object" ? [x.s1, x.s2].filter(Boolean) : []);
+
 function cekJam(v, nama) {
     if (!/^([01]\d|2[0-3]):([0-5]\d)$/.test(String(v || ""))) {
         throw new Error(nama + ": isi jam mulai dan selesai (format HH:MM, contoh 08:00).");
@@ -343,11 +351,37 @@ function cekShift(x, nama) {
     return { start, end, accounts: akun };
 }
 
+// Semua shift dianggap berputar dalam 24 jam. Setelah diurutkan, jam mulai shift berikutnya
+// harus lebih besar dari jam selesai shift sebelumnya + jeda (termasuk dari shift terakhir ke yang pertama).
+function cekJeda(daftar) {
+    if (daftar.length < 2) return;
+    const mnt = t => Number(t.slice(0, 2)) * 60 + Number(t.slice(3));
+    const iv = daftar.map(x => {
+        const m = mnt(x.start);
+        return { x, m, len: (mnt(x.end) - m + 1440) % 1440 };
+    }).sort((a, b) => a.m - b.m);
+    for (let i = 0; i < iv.length; i++) {
+        const a = iv[i], b = iv[(i + 1) % iv.length];
+        const mulaiB = i + 1 < iv.length ? b.m : b.m + 1440;
+        if (mulaiB < a.m + a.len + JEDA_MIN_MENIT) {
+            throw new Error(`Shift ${a.x.no} (${a.x.start}-${a.x.end}) dan Shift ${b.x.no} (${b.x.start}-${b.x.end}) bertabrakan atau terlalu rapat. ` +
+                `Beri jeda minimal ${JEDA_MIN_MENIT} menit: jam mulai shift berikutnya tidak boleh sama dengan jam selesai.`);
+        }
+    }
+}
+
 function setShift(username, body) {
-    const s1 = cekShift(body.s1, "Shift 1"), s2 = cekShift(body.s2, "Shift 2");
-    ubahSettings(username, s => { s.shift = { s1, s2 }; });
+    const masuk = Array.isArray(body.shifts) ? body.shifts : [];
+    if (masuk.length > MAKS_SHIFT) throw new Error("Maksimal " + MAKS_SHIFT + " shift.");
+    const daftar = masuk.map((x, i) => {
+        const c = cekShift(x, "Shift " + (i + 1));
+        return c && { ...c, no: i + 1 };
+    }).filter(Boolean);
+    cekJeda(daftar);
+    const simpan = daftar.map(({ no, ...x }) => x);
+    ubahSettings(username, s => { s.shift = simpan; });
     const off = settingsHub(username).features.shift ? "" : " (toggle Shift akun masih mati)";
-    return "Shift disimpan dan dikirim ke HP milikmu." + off;
+    return (simpan.length ? simpan.length + " shift disimpan" : "Semua shift dihapus") + " dan dikirim ke HP milikmu." + off;
 }
 
 // ---------- NOTIF DISCORD ----------
@@ -574,16 +608,10 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:240px;overflow:auto;f
 <div data-tab="server">
 <details open><summary>Fitur (hanya untuk HP milikmu)</summary><div id="fitur"></div></details>
 <details open><summary>Shift akun (hanya untuk HP milikmu)</summary>
-<p class="dim">Nyalakan toggle Shift akun di bagian Fitur. Akun yang jam shift-nya sudah lewat di-force close, lalu dibuka lagi saat shift-nya mulai. Akun yang tidak dipilih di shift mana pun jalan terus. Jam mengikuti jam di HP. Kosongkan semua isian untuk menghapus shift.</p>
-<div id="shiftbox" oninput="shiftDirty=true" onchange="shiftDirty=true">
-<section><h2>Shift 1</h2>
-<div style="display:flex;gap:8px;align-items:center"><input type="time" id="s1a"><span class="dim">sampai</span><input type="time" id="s1b"></div>
-<div id="s1akun"></div></section>
-<section><h2>Shift 2</h2>
-<div style="display:flex;gap:8px;align-items:center"><input type="time" id="s2a"><span class="dim">sampai</span><input type="time" id="s2b"></div>
-<div id="s2akun"></div></section>
-</div>
-<button class="primary" onclick="simpanShift()">Simpan shift</button></details>
+<p class="dim">Nyalakan toggle Shift akun di bagian Fitur. Akun yang jam shift-nya sudah lewat di-force close, lalu dibuka lagi saat shift-nya mulai. Maksimal 8 shift. Antar shift tidak boleh bertabrakan dan harus ada jeda minimal 1 menit (contoh: Shift 1 selesai 16:00, Shift 2 paling cepat mulai 16:01). Akun yang tidak dipilih di shift mana pun jalan terus. Jam mengikuti jam di HP.</p>
+<p class="dim" id="shiftinfo"></p>
+<div id="shiftbox" oninput="shiftDirty=true" onchange="shiftDirty=true"><div id="shiftlist"></div></div>
+<button id="shiftadd" onclick="tambahShift()">Tambah shift</button> <button class="primary" onclick="simpanShift()">Simpan shift</button></details>
 <details open><summary>Server (hanya untuk HP milikmu)</summary>
 <p class="dim" id="srv"></p>
 <input id="value" placeholder="Place ID, link game, atau link private server"><button onclick="send('server',{value:$('value').value},'')">Simpan server</button></details>
@@ -737,16 +765,36 @@ function renderUsers(list) {
   }));
 }
 const namaAkun = new Map(); // id akun -> nama, dikumpulkan dari HP milik sendiri
-let shiftDirty = false, shiftData = null;
-function renderShift() {
-  if (shiftDirty) return; // jangan timpa isian yang sedang diedit
-  const sh = shiftData || {};
-  for (const n of [1, 2]) {
-    const c = sh["s" + n] || {}, dipilih = (c.accounts || []).map(String);
-    $("s" + n + "a").value = c.start || "";
-    $("s" + n + "b").value = c.end || "";
-    const ids = [...new Set([...namaAkun.keys(), ...dipilih])];
-    $("s" + n + "akun").replaceChildren(...(ids.length ? ids.map(id => {
+const MAKS_SHIFT = 8;
+let shiftDirty = false, shiftData = [], shiftDraft = [], shiftRows = [], shiftSig = "";
+function ambilSemua() {
+  return shiftRows.map(r => ({
+    start: r.a.value,
+    end: r.b.value,
+    accounts: [...r.box.querySelectorAll("input")].filter(i => i.checked).map(i => i.value)
+  }));
+}
+function renderShift(force) {
+  if (shiftDirty && !force) return; // jangan timpa isian yang sedang diedit
+  const sh = shiftDirty ? shiftDraft : (shiftData || []);
+  const ids = [...new Set([...namaAkun.keys(), ...sh.flatMap(c => (c.accounts || []).map(String))])];
+  const sig = JSON.stringify([sh, ids.map(id => [id, namaAkun.get(id) || ""])]);
+  if (!force && sig === shiftSig) return; // tidak ada yang berubah, jangan gambar ulang
+  shiftSig = sig;
+  shiftRows = sh.map((c, n) => {
+    const dipilih = (c.accounts || []).map(String);
+    const root = el("section", ""), judul = el("div", "bar"), h = el("h2", "", "Shift " + (n + 1));
+    const hapus = el("button", "danger", "Hapus shift");
+    hapus.onclick = () => hapusShift(n);
+    judul.append(h, hapus);
+    const jam = el("div", ""), a = document.createElement("input"), b = document.createElement("input");
+    jam.style.cssText = "display:flex;gap:8px;align-items:center";
+    a.type = b.type = "time";
+    a.value = c.start || "";
+    b.value = c.end || "";
+    jam.append(a, el("span", "dim", "sampai"), b);
+    const box = el("div", "");
+    box.append(...(ids.length ? ids.map(id => {
       const row = el("label", "tg"), teks = el("div", ""), kontrol = el("div", "tg-control");
       teks.append(el("b", "", namaAkun.get(id) || "Akun " + id), el("br", ""), el("small", "", namaAkun.has(id) ? "" : "HP offline / akun sudah dihapus"));
       const cb = document.createElement("input");
@@ -757,19 +805,28 @@ function renderShift() {
       row.append(teks, kontrol);
       return row;
     }) : [el("p", "dim", "Belum ada akun. Tambah akun di bagian Perangkat dulu.")]));
-  }
+    root.append(judul, jam, box);
+    return { root, a, b, box };
+  });
+  $("shiftlist").replaceChildren(...(shiftRows.length ? shiftRows.map(r => r.root) : [el("p", "dim", "Belum ada shift. Klik Tambah shift.")]));
+  $("shiftadd").disabled = shiftRows.length >= MAKS_SHIFT;
+  $("shiftinfo").textContent = shiftRows.length + " dari maksimal " + MAKS_SHIFT + " shift";
 }
-function ambilShift(n) {
-  return {
-    start: $("s" + n + "a").value,
-    end: $("s" + n + "b").value,
-    accounts: [...$("s" + n + "akun").querySelectorAll("input")].filter(i => i.checked).map(i => i.value)
-  };
+function tambahShift() {
+  const d = ambilSemua();
+  if (d.length >= MAKS_SHIFT) { $("msg").textContent = "Maksimal " + MAKS_SHIFT + " shift."; return; }
+  d.push({start: "", end: "", accounts: []});
+  shiftDraft = d; shiftDirty = true; renderShift(true);
+}
+function hapusShift(n) {
+  const d = ambilSemua();
+  d.splice(n, 1);
+  shiftDraft = d; shiftDirty = true; renderShift(true);
 }
 async function simpanShift() {
-  const body = {s1: ambilShift(1), s2: ambilShift(2)};
+  const body = {shifts: ambilSemua()};
   await send("shift", body, "");
-  if ($("msg").textContent.indexOf("disimpan") > -1) { shiftDirty = false; shiftData = body; renderShift(); }
+  if ($("msg").textContent.indexOf("dikirim") > -1) { shiftDirty = false; shiftData = body.shifts; renderShift(true); }
 }
 function renderSettings(s) {
   shiftData = s.shift; renderShift();
