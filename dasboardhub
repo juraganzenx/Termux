@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// ROBLOX HUB V4 1806 + AUTO PRaESS CAPTCHA + NGROK - panel web (diatur dari PC) (Termux + root, Node 18+)
+// ROBLOX HUB V5 (login admin/user) - basis V4 1806 + AUTO PRaESS CAPTCHA + NGROK - panel web (diatur dari PC) (Termux + root, Node 18+)
 
 const fs = require("fs");
 const path = require("path");
@@ -44,6 +44,147 @@ function load() {
 function save(cfg) {
     fs.mkdirSync(BASE, { recursive: true, mode: 0o700 });
     fs.writeFileSync(CONFIG, JSON.stringify(cfg, null, 2), { mode: 0o600 });
+}
+
+// ---------- LOGIN & PERAN ----------
+// admin : setup server, webhook, fitur, start/stop, kelola user, lihat semua akun
+// user  : login, tambah/hapus/rejoin akun miliknya sendiri, lihat status akun miliknya
+const crypto = require("crypto");
+const SESSION_TTL = 7 * 24 * 3600 * 1000;
+const sessions = new Map();    // token -> { username, exp }
+const loginFails = new Map();  // "ip|user" -> { n, until }
+const SISTEM = { username: "sistem", role: "admin" }; // dipakai untuk perintah internal (HP tambahan)
+
+const hashPw = (pw, salt = crypto.randomBytes(16).toString("hex")) =>
+    ({ salt, hash: crypto.scryptSync(String(pw), salt, 64).toString("hex") });
+
+function cekPw(u, pw) {
+    const a = crypto.scryptSync(String(pw || ""), u.salt, 64);
+    const b = Buffer.from(u.hash, "hex");
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+const findUser = (cfg, name) =>
+    (cfg.users || []).find(u => u.username.toLowerCase() === String(name || "").toLowerCase());
+
+function cekNama(nama) {
+    if (!/^[A-Za-z0-9_.-]{3,20}$/.test(nama || "")) {
+        throw new Error("Username 3-20 karakter: huruf, angka, titik, strip, underscore.");
+    }
+}
+function cekPasswordBaru(pw) {
+    if (String(pw || "").length < 6) throw new Error("Password minimal 6 karakter.");
+    if (String(pw).length > 100) throw new Error("Password terlalu panjang.");
+}
+
+function buatUser(username, password, role) {
+    cekNama(username);
+    cekPasswordBaru(password);
+    if (role !== "admin" && role !== "user") throw new Error("Peran tidak valid.");
+    const cfg = load();
+    if (findUser(cfg, username)) throw new Error("Username sudah dipakai.");
+    (cfg.users ||= []).push({ username, ...hashPw(password), role, createdAt: Date.now() });
+    save(cfg);
+}
+
+// Dipakai dari terminal: buat admin pertama atau reset password admin
+function setAdmin(username, password) {
+    cekNama(username);
+    cekPasswordBaru(password);
+    const cfg = load();
+    const u = findUser(cfg, username);
+    if (u) Object.assign(u, hashPw(password), { role: "admin" });
+    else (cfg.users ||= []).push({ username, ...hashPw(password), role: "admin", createdAt: Date.now() });
+    save(cfg);
+}
+
+function tutupSesi(username, kecuali) {
+    for (const [t, s] of sessions) {
+        if (s.username.toLowerCase() === username.toLowerCase() && t !== kecuali) sessions.delete(t);
+    }
+}
+
+function login(username, password, ip) {
+    const k = ip + "|" + String(username).toLowerCase();
+    const f = loginFails.get(k);
+    if (f && f.until > Date.now()) throw new Error("Terlalu banyak percobaan. Coba lagi beberapa menit lagi.");
+    const u = findUser(load(), username);
+    // tetap hitung hash walau user tidak ada, supaya waktu respons sama
+    const ok = u ? cekPw(u, password) : (hashPw(password), false);
+    if (!ok) {
+        const n = (f?.n || 0) + 1;
+        loginFails.set(k, { n, until: n >= 5 ? Date.now() + 10 * 60 * 1000 : 0 });
+        throw new Error("Username atau password salah.");
+    }
+    loginFails.delete(k);
+    const token = crypto.randomBytes(32).toString("hex");
+    sessions.set(token, { username: u.username, exp: Date.now() + SESSION_TTL });
+    return { token, user: { username: u.username, role: u.role } };
+}
+
+function tokenDari(req) {
+    return /(?:^|;\s*)sid=([a-f0-9]{64})/.exec(req.headers.cookie || "")?.[1] || null;
+}
+
+// Peran selalu dibaca ulang dari config, jadi user yang dihapus langsung kehilangan akses
+function sesiDari(req) {
+    const token = tokenDari(req);
+    const s = token && sessions.get(token);
+    if (!s) return null;
+    if (s.exp < Date.now()) { sessions.delete(token); return null; }
+    const u = findUser(load(), s.username);
+    if (!u) { sessions.delete(token); return null; }
+    return { token, me: { username: u.username, role: u.role } };
+}
+
+function kelolaUser(nama, body, me, token) {
+    if (nama === "password") {
+        const cfg = load();
+        const u = findUser(cfg, me.username);
+        if (!u || !cekPw(u, body.old)) throw new Error("Password lama salah.");
+        cekPasswordBaru(body.password);
+        Object.assign(u, hashPw(body.password));
+        save(cfg);
+        tutupSesi(me.username, token);
+        return { message: "Password diganti." };
+    }
+    if (me.role !== "admin") throw new Error("Hanya admin yang bisa mengelola user.");
+    const cfg = load();
+    if (nama === "users") {
+        return {
+            users: (cfg.users || []).map(u => ({
+                username: u.username,
+                role: u.role,
+                accounts: cfg.accounts.filter(a => a.owner === u.username).length
+            }))
+        };
+    }
+    if (nama === "user-add") {
+        buatUser(String(body.username || "").trim(), body.password, body.role === "admin" ? "admin" : "user");
+        return { message: "User " + body.username + " dibuat." };
+    }
+    const target = findUser(cfg, body.username);
+    if (!target) throw new Error("User tidak ditemukan.");
+    if (nama === "user-password") {
+        cekPasswordBaru(body.password);
+        Object.assign(target, hashPw(body.password));
+        save(cfg);
+        tutupSesi(target.username);
+        return { message: "Password " + target.username + " diganti." };
+    }
+    if (nama === "user-remove") {
+        if (target.username === me.username) throw new Error("Tidak bisa menghapus akun sendiri.");
+        if (target.role === "admin" && cfg.users.filter(u => u.role === "admin").length <= 1) {
+            throw new Error("Harus tersisa minimal satu admin.");
+        }
+        cfg.users = cfg.users.filter(u => u !== target);
+        // akun Roblox milik user itu dipindah ke admin yang menghapus
+        for (const a of cfg.accounts) if (a.owner === target.username) a.owner = me.username;
+        save(cfg);
+        tutupSesi(target.username);
+        return { message: "User " + target.username + " dihapus. Akun Roblox-nya dipindah ke kamu." };
+    }
+    throw new Error("Aksi tidak dikenal.");
 }
 
 // ---------- ROBLOX API ----------
@@ -289,9 +430,10 @@ function tunnel(key) {
             );
             if (tunnelInfo) {
                 const url = new URL(tunnelInfo.public_url);
-                publicLink = `${url.origin}/?key=${encodeURIComponent(key)}`;
+                publicLink = url.origin + "/";
                 announced = true;
-                console.log(`\nLink PC (ngrok): ${publicLink}\n`);
+                print(`\nLink panel (login): ${publicLink}`);
+                print(`Link HP tambahan (rahasia, jangan dibagikan): ${url.origin}/?key=${encodeURIComponent(key)}\n`);
                 clearInterval(announceTimer);
             }
         } catch {
@@ -785,7 +927,7 @@ function stop() {
 
 // ---------- AKSI DARI PANEL ----------
 
-async function addAccounts(text) {
+async function addAccounts(text, pemilik = SISTEM) {
     const lines = String(text)
         .split(/\r?\n/)
         .map(l => l.trim())
@@ -832,6 +974,9 @@ async function addAccounts(text) {
         }
 
         let acc = cfg.accounts.find(a => a.userId === user.id);
+        if (acc && pemilik.role !== "admin" && acc.owner !== pemilik.username) {
+            throw new Error(`Akun ${user.name} sudah dimiliki user lain.`);
+        }
 
         if (!acc) {
             const pkg = PACKAGES.find(
@@ -842,7 +987,7 @@ async function addAccounts(text) {
                 throw new Error("Semua package sudah terpakai.");
             }
 
-            acc = { package: pkg };
+            acc = { package: pkg, owner: pemilik.username };
             cfg.accounts.push(acc);
         }
 
@@ -850,6 +995,7 @@ async function addAccounts(text) {
             username: user.name,
             userId: user.id,
             cookie: item.cookie,
+            owner: acc.owner || pemilik.username,
             injected: false
         });
 
@@ -873,8 +1019,11 @@ async function addAccounts(text) {
 }
 
 
-function removeAccount(userId) {
+function removeAccount(userId, pemilik = SISTEM) {
     const cfg = load();
+    const target = cfg.accounts.find(a => a.userId === userId);
+    if (!target) throw new Error("Akun tidak ditemukan.");
+    if (pemilik.role !== "admin" && target.owner !== pemilik.username) throw new Error("Itu bukan akun kamu.");
     cfg.accounts = cfg.accounts.filter(a => a.userId !== userId);
     save(cfg);
     return "Akun dihapus dari daftar.";
@@ -949,7 +1098,7 @@ async function gabung(url, key, id, name) {
             tersambung = true;
             for (const { n, cmd, body } of commands) {
                 if (!/^(start|stop|accounts|server|remove|webhook|rejoin|fitur)$/.test(cmd)) continue;
-                action(cmd, body).then(
+                action(cmd, body, SISTEM).then(
                     message => results.push({ n, ok: true, message }),
                     e => results.push({ n, ok: false, message: e.message }));
             }
@@ -962,10 +1111,11 @@ async function gabung(url, key, id, name) {
     }
 }
 
-async function rejoinManual(userId) {
+async function rejoinManual(userId, pemilik = SISTEM) {
     if (!running) throw new Error("Mulai monitoring dulu sebelum Rejoin manual.");
-    const acc = active.find(a => a.userId === String(userId));
+    const acc = active.find(a => String(a.userId) === String(userId));
     if (!acc) throw new Error("Akun tidak ditemukan atau belum aktif.");
+    if (pemilik.role !== "admin" && acc.owner !== pemilik.username) throw new Error("Itu bukan akun kamu.");
     const cfg = load();
     if (!cfg.server?.link) throw new Error("Server belum diatur.");
 
@@ -990,19 +1140,22 @@ function setFitur({ name, value }) {
 }
 
 let busy = false;
-async function action(name, body) {
+async function action(name, body, pemilik = SISTEM) {
+    if (["start", "stop", "server", "webhook", "fitur", "device-remove"].includes(name) && pemilik.role !== "admin") {
+        throw new Error("Hanya admin yang bisa melakukan ini.");
+    }
     if (name === "stop") { stop(); return "Dihentikan."; }
     if (name === "webhook") return setWebhook(body.value);
     if (name === "fitur") return setFitur(body);
     if (name === "device-remove") { agents.delete(body.id); return "HP dihapus dari daftar."; }
-    if (name === "rejoin") return await rejoinManual(body.userId);
+    if (name === "rejoin") return await rejoinManual(body.userId, pemilik);
     if (running) throw new Error("Stop dulu sebelum mengubah atau memulai.");
     if (busy) throw new Error("Masih memproses, tunggu sebentar.");
     busy = true;
     try {
-        if (name === "accounts") return await addAccounts(body.text);
+        if (name === "accounts") return await addAccounts(body.text, pemilik);
         if (name === "server") return setServer(body);
-        if (name === "remove") return removeAccount(body.userId);
+        if (name === "remove") return removeAccount(body.userId, pemilik);
         if (name === "start") {
             start().catch(e => { running = false; console.log("[!] " + e.message); });
             return "Memulai...";
@@ -1011,26 +1164,31 @@ async function action(name, body) {
     } finally { busy = false; }
 }
 
-function state() {
+function state(me = SISTEM) {
     const cfg = load();
+    const admin = me.role === "admin";
     const ram = readRamStats(cfg.accounts);
+    const milik = cfg.accounts.filter(c => admin || c.owner === me.username);
     return {
         running,
+        role: me.role,
         server: cfg.server?.type || "belum diisi",
-        features: Object.fromEntries(Object.keys(FITUR).map(k => [
+        features: admin ? Object.fromEntries(Object.keys(FITUR).map(k => [
             k, k === "antiAfk" ? cfg.features?.[k] === true : cfg.features?.[k] !== false
-        ])),
-        logs,
-        ram: {
+        ])) : undefined,
+        // user biasa hanya melihat log yang menyebut akun miliknya
+        logs: admin ? logs : logs.filter(l => milik.some(c => l.includes("[" + c.username + "]"))),
+        ram: admin ? {
             totalMb: ram.totalMb,
             usedMb: ram.usedMb,
             availableMb: ram.availableMb
-        },
-        accounts: cfg.accounts.map(c => {
+        } : null,
+        accounts: milik.map(c => {
             const a = active.find(x => x.userId === c.userId) || {};
             return {
                 id: c.userId,
                 name: c.username,
+                owner: admin ? (c.owner || "-") : undefined,
                 status: running ? a.status || "Menunggu" : "Berhenti",
                 rejoins: a.rejoins || 0,
                 ramMb: ram.clients[c.userId]?.usedMb ?? null,
@@ -1041,7 +1199,7 @@ function state() {
 }
 
 // ---------- HALAMAN ----------
-const PAGE = `<!doctype html><html lang="id"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Roblox Hub V2</title>
+const PAGE = `<!doctype html><html lang="id"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Roblox Hub V5</title>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Outfit:wght@400;500;700&display=swap">
 <style>
 :root{color-scheme:light dark;--bg:#eef1f8;--card:#fff;--text:#172038;--dim:#66708c;--line:#d8deec;--accent:#4a5cf0;--ok:#0f9f6e;--warn:#b87400;--bad:#d63b55}
@@ -1049,13 +1207,17 @@ const PAGE = `<!doctype html><html lang="id"><meta charset="utf-8"><meta name="v
 *{box-sizing:border-box}
 body{font:15px/1.5 Outfit,system-ui,sans-serif;background:var(--bg);color:var(--text);max-width:860px;margin:auto;padding:20px 16px 80px}
 h1{font-size:26px;margin:0}h2{font-size:17px;margin:0}
-input,textarea,button{font:inherit;color:inherit;border-radius:10px;border:1px solid var(--line);padding:10px 14px}
-input,textarea{width:100%;background:var(--bg);margin:6px 0}
+input,textarea,button,select{font:inherit;color:inherit;border-radius:10px;border:1px solid var(--line);padding:10px 14px}
+input,textarea,select{width:100%;background:var(--bg);margin:6px 0}
 button{background:var(--card);cursor:pointer;font-weight:500}button:hover{border-color:var(--accent)}
+button:disabled{opacity:.5;cursor:default}
 :focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .primary{background:var(--accent);border-color:var(--accent);color:var(--bg)}
 .danger{color:var(--bad)}
+.hidden{display:none!important}
 .bar{display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap;margin-bottom:14px}
+.who{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.who button{padding:6px 12px;font-size:14px}
 #devs{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px}
 .phone{text-align:left;border-radius:18px;padding:12px;border-width:2px}
 .phone.on{border-color:var(--accent)}
@@ -1075,40 +1237,99 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:240px;overflow:auto;f
 .tg input::after{content:"";position:absolute;top:2px;left:2px;width:20px;height:20px;border-radius:50%;background:var(--dim);transition:.2s}
 .tg input:checked{background:var(--accent);border-color:var(--accent)}
 .tg input:checked::after{left:22px;background:var(--bg)}
+.center{max-width:380px;margin:12vh auto 0}
+.center form>*{width:100%}
 #msg{position:fixed;left:16px;right:16px;bottom:16px;max-width:600px;margin:auto;padding:12px 16px;border-radius:12px;background:var(--text);color:var(--bg)}
 #msg:empty{display:none}
 </style>
-<div class="bar"><h1>Roblox Hub V2</h1><div><button class="primary" onclick="all('start')">Mulai semua</button> <button onclick="all('stop')">Stop semua</button></div></div>
-<div id="devs"></div>
-<p class="dim">Untuk menambah HP: jalankan skrip di HP itu, pilih "Masukkan link", lalu tempel link panel ini.</p>
+
+<div id="login" class="hidden"><section class="center">
+<h1>Roblox Hub</h1><p class="dim">Masuk untuk melanjutkan.</p>
+<form onsubmit="return masuk(event)">
+<input id="lu" placeholder="Username" autocomplete="username" required>
+<input id="lp" type="password" placeholder="Password" autocomplete="current-password" required>
+<button class="primary" id="lb">Masuk</button>
+</form></section></div>
+
+<div id="app" class="hidden">
+<div class="bar"><div><h1>Roblox Hub V5</h1>
+<div class="who"><span class="dim" id="who"></span><button onclick="gantiPw()">Ganti password</button><button onclick="keluar()">Keluar</button></div></div>
+<div class="adm"><button class="primary" onclick="all('start')">Mulai semua</button> <button onclick="all('stop')">Stop semua</button></div></div>
+<div id="devs" class="adm"></div>
+<p class="dim adm">Untuk menambah HP: jalankan skrip di HP itu, pilih "Masukkan link", lalu tempel "Link HP tambahan" yang tampil di console HP utama.</p>
 <section><div class="bar"><div><h2 id="title"></h2><span class="dim" id="info"></span></div>
-<div><button class="primary" onclick="send('start')">Mulai</button> <button onclick="send('stop')">Stop</button> <button class="danger" id="del" hidden onclick="hapusHp()">Hapus HP</button></div></div>
+<div class="adm"><button class="primary" onclick="send('start')">Mulai</button> <button onclick="send('stop')">Stop</button> <button class="danger" id="del" hidden onclick="hapusHp()">Hapus HP</button></div></div>
 <div id="list"></div></section>
-<details open><summary>Fitur</summary><div id="fitur"></div></details>
+<details open class="adm"><summary>Fitur</summary><div id="fitur"></div></details>
 <details><summary>Tambah akun</summary><textarea id="cookies" rows="5" placeholder="username1:password1:cookie1&#10;username2:password2:cookie2" style="-webkit-text-security:disc"></textarea>
 <button class="primary" onclick="send('accounts',{text:$('cookies').value})">Tambah akun</button></details>
-<details><summary>Server dan notif Discord</summary>
+<details class="adm"><summary>Server dan notif Discord</summary>
 <input id="value" placeholder="Place ID, link game, atau link private server"><button onclick="send('server',{value:$('value').value})">Simpan server</button>
 <input id="hook" type="password" placeholder="Link webhook (kosongkan untuk mematikan)"><button onclick="send('webhook',{value:$('hook').value})">Simpan notif</button></details>
+<details class="adm"><summary>Kelola user</summary>
+<div id="users"></div>
+<h2 style="margin-top:14px">Tambah user</h2>
+<input id="nu" placeholder="Username (3-20 karakter)" autocomplete="off">
+<input id="np" type="password" placeholder="Password (min 6 karakter)" autocomplete="new-password">
+<select id="nr"><option value="user">User</option><option value="admin">Admin</option></select>
+<button class="primary" onclick="tambahUser()">Tambah user</button></details>
 <details><summary>Log aktivitas</summary><pre id="log"></pre></details>
+</div>
 <div id="msg" role="status" onclick="this.textContent=''" ></div>
 <script>
-const key = new URLSearchParams(location.search).get("key");
 const $ = id => document.getElementById(id);
-let devices = [{id:"", name:"HP ini"}], selected = "";
+let me = null, devices = [{id:"", name:"HP ini"}], selected = "";
 const path = (id, name) => "/api/" + (id ? "d/" + id + "/" : "") + name;
 async function call(url, body) {
-  const r = await fetch(url, body ? {method:"POST", headers:{"x-key":key}, body:JSON.stringify(body)} : {headers:{"x-key":key}});
+  const opt = body ? {method:"POST", headers:{"x-hub":"1"}, body:JSON.stringify(body)} : {};
+  const r = await fetch(url, opt);
   const d = await r.json();
+  if (r.status === 401) { tampilLogin(); throw Object.assign(new Error(d.message), {auth:true}); }
   if (!r.ok) throw new Error(d.message);
   return d;
+}
+function tampilLogin() {
+  me = null;
+  $("app").classList.add("hidden");
+  $("login").classList.remove("hidden");
+}
+function tampilApp() {
+  $("login").classList.add("hidden");
+  $("app").classList.remove("hidden");
+  $("who").textContent = me.username + " (" + (me.role === "admin" ? "admin" : "user") + ")";
+  for (const e of document.querySelectorAll(".adm")) e.classList.toggle("hidden", me.role !== "admin");
+  selected = "";
+  refresh();
+}
+async function masuk(ev) {
+  ev.preventDefault();
+  $("lb").disabled = true;
+  try {
+    const d = await call("/api/login", {username: $("lu").value.trim(), password: $("lp").value});
+    $("lp").value = "";
+    me = d.user;
+    tampilApp();
+  } catch (e) { $("msg").textContent = e.message; }
+  $("lb").disabled = false;
+  return false;
+}
+async function keluar() {
+  try { await call("/api/logout", {}); } catch {}
+  tampilLogin();
+}
+async function gantiPw() {
+  const lama = prompt("Password lama:");
+  if (lama === null) return;
+  const baru = prompt("Password baru (min 6 karakter):");
+  if (baru === null) return;
+  send("password", {old: lama, password: baru}, "");
 }
 async function send(name, body, id = selected) {
   $("msg").textContent = "Memproses...";
   try {
     $("msg").textContent = (await call(path(id, name), body || {})).message;
     if (name === "accounts") $("cookies").value = "";
-  } catch (e) { $("msg").textContent = e.message; }
+  } catch (e) { if (!e.auth) $("msg").textContent = e.message; }
   refresh();
 }
 async function all(name) {
@@ -1145,15 +1366,38 @@ function pick(id) {
   $("log").textContent = $("info").textContent = "";
   refresh();
 }
+async function tambahUser() {
+  await send("user-add", {username: $("nu").value.trim(), password: $("np").value, role: $("nr").value}, "");
+  if ($("msg").textContent.indexOf("dibuat") > -1) { $("nu").value = ""; $("np").value = ""; }
+}
+function renderUsers(list) {
+  $("users").replaceChildren(...list.map(u => {
+    const row = el("div", "acc"), info = el("div", "");
+    info.append(el("b", "", u.username), el("br", ""), el("small", "", u.accounts + " akun Roblox"));
+    const pw = el("button", "", "Reset password");
+    pw.onclick = () => { const p = prompt("Password baru untuk " + u.username + " (min 6 karakter):"); if (p !== null) send("user-password", {username: u.username, password: p}, ""); };
+    const del = el("button", "danger", "Hapus");
+    del.disabled = u.username === me.username;
+    del.onclick = () => { if (confirm("Hapus user " + u.username + "? Akun Roblox-nya dipindah ke kamu.")) send("user-remove", {username: u.username}, ""); };
+    row.append(info, el("span", "badge " + (u.role === "admin" ? "warn" : ""), u.role), pw, del);
+    return row;
+  }));
+}
 let loading = false, again = false;
 async function refresh() {
+  if (!me) return;
   if (loading) { again = true; return; }
   loading = true;
+  const admin = me.role === "admin";
   try {
-    devices = [{id:"", name:"HP ini"}, ...await call("/api/devices")];
+    devices = [{id:"", name:"HP ini"}];
+    if (admin) {
+      devices.push(...await call("/api/devices"));
+      call("/api/users").then(d => renderUsers(d.users)).catch(() => {});
+    }
     if (!devices.some(v => v.id === selected)) selected = "";
-    const states = await Promise.all(devices.map(v => call(path(v.id, "state")).catch(() => null)));
-    $("devs").replaceChildren(...devices.map((v, i) => {
+    const states = await Promise.all(devices.map(v => call(path(v.id, "state")).catch(e => { if (e.auth) throw e; return null; })));
+    if (admin) $("devs").replaceChildren(...devices.map((v, i) => {
       const s = states[i], tile = el("button", "phone" + (v.id === selected ? " on" : ""));
       tile.onclick = () => pick(v.id);
       tile.setAttribute("aria-pressed", v.id === selected);
@@ -1166,28 +1410,29 @@ async function refresh() {
       return tile;
     }));
     const i = devices.findIndex(v => v.id === selected), d = states[i];
-    $("title").textContent = devices[i].name;
+    $("title").textContent = admin ? devices[i].name : "Akun saya";
     $("del").hidden = !selected;
     if (!d) { $("list").replaceChildren(); $("fitur").replaceChildren(); $("log").textContent = ""; throw 0; }
     const fmtRam = mb => mb == null ? "Tidak tersedia" : mb.toLocaleString("id-ID") + " MB";
     $("info").textContent = (d.running ? "Berjalan" : "Berhenti") + " | Server: " + d.server
-      + " | RAM device: " + fmtRam(d.ram?.usedMb) + " terpakai / "
-      + fmtRam(d.ram?.availableMb) + " tersedia / " + fmtRam(d.ram?.totalMb) + " total";
+      + (admin && d.ram ? " | RAM device: " + fmtRam(d.ram.usedMb) + " terpakai / "
+      + fmtRam(d.ram.availableMb) + " tersedia / " + fmtRam(d.ram.totalMb) + " total" : "");
     $("list").replaceChildren(...d.accounts.map(a => {
       const row = el("div", "acc"), info = el("div", "");
       info.append(el("b", "", a.name), el("br", ""), el("small", "",
-        "RAM client: " + (a.ramMb == null ? "Tidak tersedia" : a.ramMb.toLocaleString("id-ID") + " MB")
+        (admin && a.owner ? "Pemilik: " + a.owner + " | " : "")
+        + "RAM client: " + (a.ramMb == null ? "Tidak tersedia" : a.ramMb.toLocaleString("id-ID") + " MB")
         + " | Rejoin " + a.rejoins
         + (a.checked === null ? ", belum dicek" : ", dicek " + a.checked + " dtk lalu")));
       const rejoin = el("button", "", "Rejoin");
       rejoin.disabled = !d.running;
       rejoin.onclick = () => send("rejoin", {userId: a.id});
       const del = el("button", "danger", "Hapus");
-      del.onclick = () => { if (confirm("Hapus " + a.name + " di " + devices[i].name + "?")) send("remove", {userId: a.id}); };
+      del.onclick = () => { if (confirm("Hapus " + a.name + "?")) send("remove", {userId: a.id}); };
       row.append(info, el("span", "badge " + warna(a.status), a.status), rejoin, del);
       return row;
     }));
-    $("fitur").replaceChildren(...Object.entries(FITUR_UI).map(([k, [judul, ket]]) => {
+    if (admin) $("fitur").replaceChildren(...Object.entries(FITUR_UI).map(([k, [judul, ket]]) => {
       const row = el("label", "tg"), teks = el("div", "");
       teks.append(el("b", "", judul), el("br", ""), el("small", "", ket));
       const kontrol = el("div", "tg-control");
@@ -1211,65 +1456,126 @@ async function refresh() {
     }));
     if (!d.accounts.length) $("list").append(el("p", "dim", "Belum ada akun. Buka Tambah akun untuk mengisinya."));
     $("log").textContent = d.logs.join("\\n");
-  } catch { $("info").textContent = "Tidak tersambung."; }
+  } catch (e) { if (!e || !e.auth) $("info").textContent = "Tidak tersambung."; }
   loading = false;
   if (again) { again = false; refresh(); }
 }
-refresh(); setInterval(refresh, 5000);
+async function boot() {
+  try { me = (await call("/api/me")).user; tampilApp(); }
+  catch (e) { if (!e.auth) tampilLogin(); }
+}
+boot(); setInterval(refresh, 5000);
 </script>`;
 
 // ---------- SERVER ----------
 const cfg = load();
 cfg.webKey ||= require("crypto").randomBytes(12).toString("hex");
 save(cfg);
-const key = cfg.webKey;
+const key = cfg.webKey; // kunci perangkat: hanya untuk HP tambahan, bukan untuk login panel
+
+async function bacaBody(req) {
+    let raw = "";
+    for await (const chunk of req) {
+        raw += chunk;
+        if (raw.length > 100000) throw new Error("Data terlalu besar.");
+    }
+    return JSON.parse(raw || "{}");
+}
+
+const KOMANDO_HP = "state|start|stop|accounts|server|remove|webhook|rejoin|fitur";
 
 function utama() {
 require("http").createServer(async (req, res) => {
     const url = new URL(req.url, "http://x");
-    const reply = (code, data) => {
-        res.writeHead(code, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+    const ip = String(req.headers["x-forwarded-for"] || req.socket.remoteAddress || "").split(",")[0].trim();
+    const reply = (code, data, extra = {}) => {
+        res.writeHead(code, { "Content-Type": "application/json", "Cache-Control": "no-store", ...extra });
         res.end(JSON.stringify(data));
     };
     if (req.method === "GET" && url.pathname === "/") {
-        if (url.searchParams.get("key") !== key) return reply(403, { message: "Kunci salah" });
-        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Referrer-Policy": "no-referrer" });
+        res.writeHead(200, {
+            "Content-Type": "text/html; charset=utf-8",
+            "Referrer-Policy": "no-referrer",
+            "Cache-Control": "no-store"
+        });
         return res.end(PAGE);
     }
-    if (req.headers["x-key"] !== key) return reply(403, { message: "Kunci salah" });
     try {
+        // HP tambahan melapor dengan kunci perangkat
+        if (url.pathname === "/api/agent") {
+            if (req.headers["x-key"] !== key) return reply(403, { message: "Kunci salah" });
+            return reply(200, lapor(await bacaBody(req)));
+        }
+        // header kustom ini tidak bisa dikirim lintas situs tanpa izin, jadi menahan CSRF
+        if (req.method === "POST" && req.headers["x-hub"] !== "1") return reply(403, { message: "Permintaan ditolak." });
+        const body = await bacaBody(req);
+
+        if (url.pathname === "/api/login") {
+            const { token, user } = login(String(body.username || ""), String(body.password || ""), ip);
+            const secure = req.headers["x-forwarded-proto"] === "https" ? "; Secure" : "";
+            return reply(200, { user }, {
+                "Set-Cookie": `sid=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_TTL / 1000}${secure}`
+            });
+        }
+
+        const sesi = sesiDari(req);
+        if (!sesi) return reply(401, { message: "Belum login." });
+        const { me, token } = sesi;
+        const admin = me.role === "admin";
+
+        if (url.pathname === "/api/me") return reply(200, { user: me });
+        if (url.pathname === "/api/logout") {
+            sessions.delete(token);
+            return reply(200, { message: "Keluar." }, { "Set-Cookie": "sid=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0" });
+        }
+
         if (url.pathname === "/api/devices") {
-            return reply(200, [...agents].map(([id, a]) => ({ id, name: a.name })));
+            return reply(200, admin ? [...agents].map(([id, a]) => ({ id, name: a.name })) : []);
         }
-        // /api/d/<id>/<perintah> untuk HP tambahan
-        const [, id, cmd] = url.pathname.match(/^\/api\/d\/(\w+)\/(state|start|stop|accounts|server|remove|webhook|rejoin|fitur)$/) || [];
-        const dev = id && agents.get(id);
-        if (id && !dev) throw new Error("HP tidak ditemukan.");
-        if (cmd === "state") {
-            if (!online(dev)) throw new Error("Offline");
-            return reply(200, dev.state);
+        // /api/d/<id>/<perintah> untuk HP tambahan (khusus admin)
+        const m = url.pathname.match(new RegExp("^/api/d/(\\w+)/(" + KOMANDO_HP + ")$"));
+        if (m) {
+            if (!admin) return reply(403, { message: "Hanya admin yang bisa mengatur HP tambahan." });
+            const dev = agents.get(m[1]);
+            if (!dev) throw new Error("HP tidak ditemukan.");
+            if (m[2] === "state") {
+                if (!online(dev)) throw new Error("Offline");
+                return reply(200, dev.state);
+            }
+            return reply(200, await perintah(dev, m[2], body));
         }
-        if (url.pathname === "/api/state") return reply(200, state());
-        let raw = "";
-        for await (const chunk of req) {
-            raw += chunk;
-            if (raw.length > 100000) throw new Error("Data terlalu besar.");
+
+        if (url.pathname === "/api/state") return reply(200, state(me));
+
+        const nama = url.pathname.slice(5);
+        if (["users", "user-add", "user-remove", "user-password", "password"].includes(nama)) {
+            return reply(200, kelolaUser(nama, body, me, token));
         }
-        const body = JSON.parse(raw || "{}");
-        if (url.pathname === "/api/agent") return reply(200, lapor(body));
-        if (dev) return reply(200, await perintah(dev, cmd, body));
-        reply(200, { message: await action(url.pathname.slice(5), body) });
+        reply(200, { message: await action(nama, body, me) });
     } catch (e) {
         reply(400, { message: e.message });
     }
 }).on("error", e => { print("[!] Panel gagal: " + e.message); process.exit(1); })
   .listen(PORT, "127.0.0.1", () => {
-      print(`Panel: http://localhost:${PORT}/?key=${key}`);
+      print(`Panel: http://localhost:${PORT}/`);
       tunnel(key);
   });
 }
 
 // ---------- PILIH MODE ----------
+// Admin pertama dibuat lewat terminal HP utama, bukan lewat web, supaya tidak ada pendaftaran terbuka.
+async function aturAdmin(tanya, paksa) {
+    const ada = (load().users || []).some(u => u.role === "admin");
+    if (ada && !paksa) return;
+    console.log(ada ? "Atur admin: isi username admin yang ada untuk reset password, atau nama baru." : "Belum ada admin. Buat akun admin pertama.");
+    while (true) {
+        const nama = await tanya("Username admin: ");
+        const pw = await tanya("Password admin (min 6 karakter): ");
+        try { setAdmin(nama, pw); console.log("[+] Admin tersimpan: " + nama); return; }
+        catch (e) { console.log("[!] " + e.message); }
+    }
+}
+
 async function mulai() {
     const rl = require("readline").createInterface({ input: process.stdin });
     const lines = rl[Symbol.asyncIterator]();
@@ -1279,10 +1585,14 @@ async function mulai() {
         if (done) process.exit(0);
         return value.trim();
     };
-    console.log("1. Buat link (HP utama)\n2. Masukkan link (HP tambahan)");
+    console.log("1. Buat link (HP utama)\n2. Masukkan link (HP tambahan)\n3. Buat / reset admin (HP utama)");
     let pilih;
-    do pilih = await tanya("Pilih 1/2: "); while (pilih !== "1" && pilih !== "2");
-    if (pilih === "1") { rl.close(); return utama(); }
+    do pilih = await tanya("Pilih 1/2/3: "); while (!["1", "2", "3"].includes(pilih));
+    if (pilih === "1" || pilih === "3") {
+        await aturAdmin(tanya, pilih === "3");
+        rl.close();
+        return utama();
+    }
 
     const data = load();
     const name = await tanya(`Nama HP ini${data.name ? ` [Enter = ${data.name}]` : ""}: `) || data.name || "HP tambahan";
