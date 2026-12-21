@@ -605,11 +605,19 @@ function dalamShift(sh, now = new Date()) {
     return a < b ? n >= a && n < b : n >= a || n < b; // shift lewat tengah malam: mis. 22:00-06:00
 }
 
+// Shift bisa dibatasi ke HP tertentu lewat field `devices` (array agentId) atau `agentId`.
+// Tanpa field itu, shift berlaku untuk semua HP (perilaku lama tetap jalan).
+function shiftUntukHpIni(x) {
+    const target = Array.isArray(x?.devices) ? x.devices : x?.agentId ? [x.agentId] : null;
+    if (!target || !target.length) return true;
+    return target.map(String).includes(String(load().agentId));
+}
+
 function harusJalan(acc, now = new Date()) {
     if (!fitur("shift")) return true;
     const sh = load().shift;
     const daftar = Array.isArray(sh) ? sh : [sh?.s1, sh?.s2]; // bentuk lama {s1, s2} tetap terbaca
-    const milik = daftar.filter(x => Array.isArray(x?.accounts) && x.accounts.map(String).includes(String(acc.userId)));
+    const milik = daftar.filter(x => shiftUntukHpIni(x) && Array.isArray(x?.accounts) && x.accounts.map(String).includes(String(acc.userId)));
     if (!milik.length) return true; // tidak masuk shift mana pun: jalan terus
     return milik.some(x => dalamShift(x, now));
 }
@@ -746,6 +754,21 @@ async function start() {
 function stop() {
     run++;
     running = false;
+    // Force close semua client Roblox milik akun di HP ini (bukan hanya yang sedang aktif).
+    const pkgs = [...new Set(load().accounts.map(a => a.package).filter(p => PACKAGES.includes(p)))];
+    for (const pkg of pkgs) {
+        try { su(`am force-stop ${pkg}`); }
+        catch (e) { console.log(`[Stop] Gagal force close ${pkg}: ${e.message}`); }
+    }
+    for (const acc of active) {
+        acc.launching = false;
+        acc.shiftOff = false;
+        acc.wasInGame = false;
+        acc.offlineSince = null;
+        acc.captcha = false;
+        acc.needsCheck = false;
+    }
+    active = [];
     if (touchShell && !touchShell.killed) {
         touchShell.stdin.end();
         touchShell = null;
