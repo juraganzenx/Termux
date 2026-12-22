@@ -1035,6 +1035,7 @@ async function siapkanLogin() {
 
 // ---------- SAMBUNG KE ADMIN ----------
 let settingsV = 0;
+let autoStartAttempted = false;
 
 function terapkanSettings(s) {
     const cfg = load();
@@ -1080,8 +1081,36 @@ async function sambung() {
             if (!res.ok) throw new Error((await res.json().catch(() => ({}))).message || "HTTP " + res.status);
             const { commands, settings } = await res.json();
             if (settings) terapkanSettings(settings);
-            if (tersambung !== true) console.log("[+] Tersambung ke admin.");
-            tersambung = true;
+
+if (tersambung !== true) {
+    console.log("[+] Tersambung ke admin.");
+}
+
+tersambung = true;
+
+// ---------- AUTO START PERTAMA ----------
+if (!autoStartAttempted) {
+    const cfg = load();
+
+    if (
+        Array.isArray(cfg.accounts) &&
+        cfg.accounts.length > 0 &&
+        cfg.server?.link
+    ) {
+        autoStartAttempted = true;
+
+        console.log("[AUTO START] Konfigurasi tersedia.");
+        console.log("[AUTO START] Menjalankan semua akun Roblox...");
+
+        action("start", {}).then(
+            message => console.log("[AUTO START] " + message),
+            error => {
+                autoStartAttempted = false;
+                console.log("[AUTO START] Gagal: " + error.message);
+            }
+        );
+    }
+}
             for (const { n, cmd, body } of commands) {
                 if (!/^(start|stop|accounts|remove|rejoin)$/.test(cmd)) continue;
                 action(cmd, body || {}).then(
