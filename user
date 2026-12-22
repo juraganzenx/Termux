@@ -17,6 +17,8 @@ const CHECK_INTERVAL = 10000;  // jeda cek status
 const ANTI_AFK_INTERVAL = 5 * 60 * 1000; // double click tiap 5 menit
 const REJOIN_AFTER = 50000;    // rejoin jika di luar game selama 50 detik
 const JOIN_TIMEOUT = 50000;   // batas tunggu masuk game
+const PRESET_ULTRA = true; // false = grafik tidak diubah, trim tiap 2 menit
+const TRIM_INTERVAL = (PRESET_ULTRA ? 1 : 2) * 60 * 1000;
 const BATAS_TAHAN_MS = 20000;  // pengaman: lepas tahanan setelah 30 detik
 const TARGET_WORDS = ["press", "katakeduanyaapa"]; // kata kunci captcha untuk ditahan
 
@@ -24,7 +26,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 const bersih = teks => teks.replace(/[^A-Za-z0-9]/g, "").toLowerCase();
 
 // Toggle fitur: nilainya dikirim admin dan disimpan di config.features
-const FITUR = { notif: "Notifikasi", rejoin: "Rejoin otomatis", press: "Auto press captcha", antiAfk: "Anti AFK", shift: "Shift akun" };
+const FITUR = { notif: "Notifikasi", rejoin: "Rejoin otomatis", press: "Auto press captcha", antiAfk: "Anti AFK", shift: "Shift akun", trim: "Trim RAM" };
 const fitur = nama => {
     const cfg = load();
     return nama === "antiAfk" || nama === "shift" ? cfg.features?.[nama] === true : cfg.features?.[nama] !== false;
@@ -273,6 +275,62 @@ function isAllowedHubUrl(url) {
         host.endsWith(".ngrok.app");
 }
 
+// ---------- TRIM RAM ----------
+// Meminta Roblox melepas memori yang tidak terpakai. Game tidak ditutup, data tidak dihapus.
+let trimLastAt = Date.now();
+
+function pssMb(pkg) {
+    try {
+        const m = su(`dumpsys meminfo ${pkg}`).match(/^\s*TOTAL(?:\s+PSS:)?\s+([\d,]+)/m);
+        return m ? Math.round(Number(m[1].replace(/,/g, "")) / KB_TO_MB) : null;
+    } catch {
+        return null;
+    }
+}
+
+async function trimRam(acc) {
+    if (!running || acc.launching || acc.captcha || !acc.wasInGame) return;
+    const sebelum = pssMb(acc.package);
+    try {
+        su(`am send-trim-memory ${acc.package} RUNNING_CRITICAL`);
+    } catch (e) {
+        const detail = e.stderr?.toString().trim() || e.message;
+        return console.log(`[${acc.username}] Trim RAM gagal: ${detail.split("\n")[0]}`);
+    }
+    await sleep(3000);
+    const sesudah = pssMb(acc.package);
+    ramCache.at = 0; // supaya dashboard membaca angka terbaru
+    console.log(`[${acc.username}] Trim RAM: ${sebelum ?? "?"} MB -> ${sesudah ?? "?"} MB`);
+}
+
+// ---------- PRESET ULTRA LOW ----------
+// Hanya mengganti nilai yang sudah ada di file setelan Roblox. Dipanggil saat Roblox tertutup.
+function presetUltra(acc) {
+    if (!PRESET_ULTRA) return;
+    let work;
+    try {
+        const file = su(`find /data/data/${acc.package} -name 'GlobalBasicSettings_*.xml' ! -name '*Studio*'`).split("\n")[0];
+        if (!file) return console.log(`[${acc.username}] Preset: file setelan grafik tidak ditemukan.`);
+        let xml = su(`cat '${file}'`);
+        const nilai = { SavedQualityLevel: 1, GraphicsQualityLevel: 1, FramerateCap: 30, MasterVolume: 0 };
+        const diubah = [];
+        for (const [nama, v] of Object.entries(nilai)) {
+            const re = new RegExp(`(name="${nama}">)[^<]*(<)`);
+            if (re.test(xml)) { xml = xml.replace(re, `$1${v}$2`); diubah.push(nama); }
+        }
+        work = fs.mkdtempSync(path.join(process.env.HOME, "rbx_tmp."));
+        const tmp = path.join(work, "settings.xml");
+        fs.writeFileSync(tmp, xml + "\n", { mode: 0o600 });
+        su(`cat '${tmp}' > '${file}'`);
+        console.log(`[${acc.username}] Preset ultra low: ${diubah.join(", ") || "tidak ada setelan yang cocok"}`);
+    } catch (e) {
+        const detail = e.stderr?.toString().trim() || e.message;
+        console.log(`[${acc.username}] Preset gagal: ${detail.split("\n")[0]}`);
+    } finally {
+        if (work) fs.rmSync(work, { recursive: true, force: true });
+    }
+}
+
 // ---------- CLEAR CACHE ----------
 // Hanya menghapus cache milik package Roblox yang sedang di-rejoin.
 // Tidak memakai `pm clear` agar data akun, cookie login, dan pengaturan tetap aman.
@@ -315,6 +373,7 @@ async function launch(acc, link, id) {
         if (id !== run) return false;
 
         arrange(acc);
+        presetUltra(acc);
         su(`am start -a android.intent.action.VIEW -d '${link}' -p ${acc.package}`);
 
         const end = Date.now() + JOIN_TIMEOUT;
@@ -714,6 +773,15 @@ async function start() {
                 if (id !== run) return;
                 try { await doubleClickClient(acc); }
                 catch (e) { console.log(`[${acc.username}] Anti AFK gagal: ${e.message}`); }
+            }
+        }
+
+        // Trim RAM semua client yang sedang di dalam game.
+        if (fitur("trim") && Date.now() - trimLastAt >= TRIM_INTERVAL) {
+            trimLastAt = Date.now();
+            for (const acc of jalan) {
+                if (id !== run) return;
+                await trimRam(acc);
             }
         }
 
