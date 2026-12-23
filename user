@@ -189,7 +189,17 @@ function screenSize() {
 // Posisi jendela disimpan clone (App Cloner) di preferences.
 // Ditulis saat Roblox mati, sebelum dibuka lagi.
 function arrange(acc) {
-    const file = `/data/data/${acc.package}/shared_prefs/${acc.package}_preferences.xml`;
+    // Jangan mengasumsikan nama `${package}_preferences.xml`.
+    // Cari XML yang benar-benar menyimpan empat key posisi App Cloner.
+    // prefs.xml milik Roblox (berisi FFlag) tidak akan disentuh jika key ini tidak ada.
+    const dir = `/data/data/${acc.package}/shared_prefs`;
+    const keys = [
+        "app_cloner_current_window_left",
+        "app_cloner_current_window_top",
+        "app_cloner_current_window_right",
+        "app_cloner_current_window_bottom"
+    ];
+
     let work;
     try {
         const [w, h] = screenSize();
@@ -201,11 +211,43 @@ function arrange(acc) {
         const y = Math.floor(acc.slot / cols) * ch;
         const pos = { left: x, top: y, right: x + cw, bottom: y + ch };
 
-        let xml = su(`cat '${file}'`);
+        // Daftar file XML saja; file yang tidak ada dilewati.
+        const files = su(`find '${dir}' -maxdepth 1 -type f -name '*.xml' 2>/dev/null`)
+            .split(/\r?\n/)
+            .map(s => s.trim())
+            .filter(Boolean);
+
+        let file = null;
+        let xml = null;
+
+        for (const candidate of files) {
+            try {
+                const content = su(`cat '${candidate}'`);
+                if (keys.every(key => content.includes(`name="${key}"`))) {
+                    file = candidate;
+                    xml = content;
+                    break;
+                }
+            } catch {
+                // File tidak bisa dibaca: lanjutkan ke XML berikutnya.
+            }
+        }
+
+        if (!file) {
+            console.log(
+                `[${acc.username}] Setelan posisi App Cloner tidak ditemukan; ` +
+                `pengaturan jendela dilewati (Roblox tetap dilanjutkan).`
+            );
+            return;
+        }
+
         for (const [side, value] of Object.entries(pos)) {
-            const re = new RegExp(`(name="app_cloner_current_window_${side}" value=")-?\\d+(")`);
+            const re = new RegExp(
+                `(name="app_cloner_current_window_${side}"\\s+value=")-?\\d+(")`
+            );
             if (!re.test(xml)) {
-                return console.log(`[${acc.username}] Setelan jendela belum ada. Buka dan geser jendelanya sekali.`);
+                console.log(`[${acc.username}] Format posisi App Cloner tidak dikenali; pengaturan jendela dilewati.`);
+                return;
             }
             xml = xml.replace(re, `$1${value}$2`);
         }
@@ -213,11 +255,14 @@ function arrange(acc) {
         work = fs.mkdtempSync(path.join(process.env.HOME, "rbx_tmp."));
         const tmp = path.join(work, "prefs.xml");
         fs.writeFileSync(tmp, xml + "\n", { mode: 0o600 });
-        // cat > menjaga pemilik dan izin file asli
+
+        // Menulis hanya ke file yang terbukti berisi keempat key posisi App Cloner.
+        // Tidak membuat file baru dan tidak menyentuh prefs.xml FFlag Roblox.
         su(`cat '${tmp}' > '${file}'`);
+        console.log(`[${acc.username}] Posisi jendela App Cloner diperbarui.`);
     } catch (e) {
         const detail = e.stderr?.toString().trim() || e.message;
-        console.log(`[${acc.username}] Gagal rapikan: ${detail.split("\n")[0]}`);
+        console.log(`[${acc.username}] Gagal mengatur posisi jendela: ${detail.split("\n")[0]}`);
     } finally {
         if (work) fs.rmSync(work, { recursive: true, force: true });
     }
