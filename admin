@@ -268,11 +268,11 @@ function tunnel() {
 }
 
 // ---------- PENGATURAN PER USER (hanya berlaku untuk HP milik user itu) ----------
-const FITUR_DEFAULT = { notif: true, rejoin: true, press: true, antiAfk: false, shift: false };
+const FITUR_DEFAULT = { notif: true, rejoin: true, press: true, antiAfk: false, shift: false, trim: true };
 
 function settingsHub(username) {
     const s = (load().userSettings || {})[username] || {};
-    return { v: s.v || 1, server: s.server || null, shift: normShift(s.shift), features: { ...FITUR_DEFAULT, ...(s.features || {}) } };
+    return { v: s.v || 1, fps: s.fps || null, res: s.res || null, server: s.server || null, shift: normShift(s.shift), features: { ...FITUR_DEFAULT, ...(s.features || {}) } };
 }
 
 function ubahSettings(username, fn) {
@@ -322,6 +322,20 @@ function setFitur(username, { name, value }) {
     if (!(name in FITUR_DEFAULT)) throw new Error("Fitur tidak dikenal.");
     ubahSettings(username, s => { s.features = { ...s.features, [name]: !!value }; });
     return `Fitur ${name} ${value ? "aktif" : "dimatikan"}.`;
+}
+
+// FPS cap dan resolusi. Kolom kosong = nilai bawaan. Batasnya sama dengan di hub_user.js.
+function setGrafik(username, body) {
+    const angka = (v, bawaan, min, max, nama) => {
+        if (v === undefined || v === null || String(v).trim() === "") return bawaan;
+        const n = Number(v);
+        if (!Number.isInteger(n) || n < min || n > max) throw new Error(`${nama} harus angka bulat ${min}-${max}.`);
+        return n;
+    };
+    const fps = angka(body.fps, 30, 5, 240, "FPS cap");
+    const res = angka(body.res, 360, 200, 1080, "Resolusi");
+    ubahSettings(username, s => { s.fps = fps; s.res = res; });
+    return `FPS cap ${fps} dan resolusi ${res} dikirim ke HP milikmu. Berlaku setelah Stop lalu Mulai.`;
 }
 
 // Shift: 1-8 kelompok akun, masing-masing punya jam mulai-selesai (mengikuti jam HP). Disimpan per user.
@@ -424,6 +438,7 @@ async function aksiHub(nama, body, username) {
     if (nama === "webhook") return await setWebhook(username, body.value);
     if (nama === "fitur") return setFitur(username, body);
     if (nama === "shift") return setShift(username, body);
+    if (nama === "grafik") return setGrafik(username, body);
     throw new Error("Aksi tidak dikenal.");
 }
 
@@ -607,6 +622,11 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:240px;overflow:auto;f
 
 <div data-tab="server">
 <details open><summary>Fitur (hanya untuk HP milikmu)</summary><div id="fitur"></div></details>
+<details open><summary>Grafik (hanya untuk HP milikmu)</summary>
+<p class="dim">Makin kecil makin ringan. Berlaku setelah Stop lalu Mulai.</p>
+<label>FPS cap (5-240)<input id="fps" type="number" min="5" max="240" placeholder="bawaan 30" oninput="grafikDirty=true"></label>
+<label>Resolusi, sisi pendek layar (200-1080)<input id="res" type="number" min="200" max="1080" placeholder="bawaan 360" oninput="grafikDirty=true"></label>
+<button class="primary" onclick="simpanGrafik()">Simpan grafik</button></details>
 <details open><summary>Shift akun (hanya untuk HP milikmu)</summary>
 <p class="dim">Nyalakan toggle Shift akun di bagian Fitur. Akun yang jam shift-nya sudah lewat di-force close, lalu dibuka lagi saat shift-nya mulai. Maksimal 8 shift. Antar shift tidak boleh bertabrakan dan harus ada jeda minimal 1 menit (contoh: Shift 1 selesai 16:00, Shift 2 paling cepat mulai 16:01). Akun yang tidak dipilih di shift mana pun jalan terus. Jam mengikuti jam di HP.</p>
 <p class="dim" id="shiftinfo"></p>
@@ -731,6 +751,7 @@ const FITUR_UI = {
   rejoin: ["Rejoin otomatis", "Buka ulang Roblox jika 50 detik di luar game"],
   press: ["Auto press captcha", "Tahan tombol Press and hold otomatis"],
   antiAfk: ["Anti AFK", "Double click setiap client tiap 5 menit"],
+  trim: ["Trim RAM", "Paksa kompaksi memori tiap 5 menit (pakai sedikit CPU)"],
   shift: ["Shift akun", "Akun di luar jam shift-nya di-force close (atur jam di bagian Shift)"]
 };
 const warna = st => st === "In game" ? "ok" : st === "Perlu dicek" ? "bad" : st === "Berhenti" || st === "Menunggu" || st === "Di luar shift" ? "" : "warn";
@@ -828,7 +849,13 @@ async function simpanShift() {
   await send("shift", body, "");
   if ($("msg").textContent.indexOf("dikirim") > -1) { shiftDirty = false; shiftData = body.shifts; renderShift(true); }
 }
+let grafikDirty = false;
+async function simpanGrafik() {
+  await send("grafik", {fps: $("fps").value, res: $("res").value}, "");
+  if ($("msg").textContent.indexOf("dikirim") > -1) { grafikDirty = false; refresh(); }
+}
 function renderSettings(s) {
+  if (!grafikDirty) { $("fps").value = s.fps || ""; $("res").value = s.res || ""; } // jangan timpa yang sedang diketik
   shiftData = s.shift; renderShift();
   $("srv").textContent = "Server saat ini: " + s.server;
   $("hooksts").textContent = "Webhook Discord: " + (s.webhook ? "sudah diatur" : "belum diatur");
@@ -897,6 +924,7 @@ async function refresh() {
     if (!d) { $("list").replaceChildren(); $("log").textContent = ""; $("info").textContent = "HP offline."; throw 0; }
     const fmtRam = mb => mb == null ? "Tidak tersedia" : mb.toLocaleString("id-ID") + " MB";
     $("info").textContent = (d.running ? "Berjalan" : "Berhenti") + " | Server: " + d.server
+      + (d.fps ? " | FPS " + d.fps + ", resolusi " + d.res : "")
       + " | RAM device: " + fmtRam(d.ram?.usedMb) + " terpakai / "
       + fmtRam(d.ram?.availableMb) + " tersedia / " + fmtRam(d.ram?.totalMb) + " total";
     $("list").replaceChildren(...d.accounts.map(a => {
@@ -1010,9 +1038,9 @@ require("http").createServer(async (req, res) => {
         }
         if (nama === "settings") {
             const st = settingsHub(me.username);
-            return reply(200, { server: st.server?.type || "belum diisi", features: st.features, shift: st.shift, webhook: !!(load().userSettings || {})[me.username]?.webhook });
+            return reply(200, { server: st.server?.type || "belum diisi", features: st.features, shift: st.shift, fps: st.fps, res: st.res, webhook: !!(load().userSettings || {})[me.username]?.webhook });
         }
-        if (["server", "webhook", "fitur", "shift"].includes(nama)) {
+        if (["server", "webhook", "fitur", "shift", "grafik"].includes(nama)) {
             // fitur, server, dan webhook milik masing-masing user, tidak memengaruhi user lain
             return reply(200, { message: await aksiHub(nama, body, me.username) });
         }
