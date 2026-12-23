@@ -20,6 +20,14 @@ const JOIN_TIMEOUT = 50000;   // batas tunggu masuk game
 const PRESET_ULTRA = true; // false = grafik tidak diubah, trim tiap 2 menit
 const TRIM_INTERVAL = (PRESET_ULTRA ? 1 : 2) * 60 * 1000;
 const BATAS_TAHAN_MS = 20000;  // pengaman: lepas tahanan setelah 30 detik
+const RES_PENDEK = 360;                   // sisi pendek layar (px); naikkan ke 480/540 jika bermasalah
+// Aplikasi bawaan yang aman dimatikan (bisa dikembalikan: node hub_user.js restore)
+const APP_TIDAK_PERLU = [
+    "com.google.android.youtube", "com.google.android.apps.youtube.music", "com.google.android.gm",
+    "com.google.android.apps.maps", "com.google.android.apps.photos", "com.google.android.videos",
+    "com.google.android.music", "com.google.android.apps.tachyon", "com.android.email",
+    "com.android.calendar", "com.android.music"
+];
 const TARGET_WORDS = ["press", "katakeduanyaapa"]; // kata kunci captcha untuk ditahan
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -224,7 +232,7 @@ const KB_TO_MB = 1024;
 
 function readRamStats(accounts) {
     // Cache singkat supaya polling dashboard tidak membebani device.
-    if (ramCache.value && Date.now() - ramCache.at < 4000) {
+    if (ramCache.value && Date.now() - ramCache.at < 60000) {
         return ramCache.value;
     }
 
@@ -299,7 +307,6 @@ async function trimRam(acc) {
     }
     await sleep(3000);
     const sesudah = pssMb(acc.package);
-    ramCache.at = 0; // supaya dashboard membaca angka terbaru
     console.log(`[${acc.username}] Trim RAM: ${sebelum ?? "?"} MB -> ${sesudah ?? "?"} MB`);
 }
 
@@ -331,23 +338,61 @@ function presetUltra(acc) {
     }
 }
 
-// ---------- CLEAR CACHE ----------
-// Hanya menghapus cache milik package Roblox yang sedang di-rejoin.
-// Tidak memakai `pm clear` agar data akun, cookie login, dan pengaturan tetap aman.
-function clearRobloxCache(acc) {
-    const pkg = acc.package;
-    if (!PACKAGES.includes(pkg)) throw new Error("Package Roblox tidak dikenal; clear cache dibatalkan.");
+// ---------- MODE RINGAN ----------
+function kecilkanLayar() {
+    try {
+        const size = su("wm size").match(/Physical size:\s*(\d+)x(\d+)/);
+        const dpi = su("wm density").match(/Physical density:\s*(\d+)/);
+        if (!size || !dpi) return console.log("[Layar] Ukuran layar tidak terbaca, resolusi tidak diubah.");
+        const w = Number(size[1]), h = Number(size[2]);
+        const skala = RES_PENDEK / Math.min(w, h);
+        if (skala >= 1) return;
+        const genap = n => Math.round(n * skala / 2) * 2;
+        save({ ...load(), layarDiubah: true });
+        su(`wm size ${genap(w)}x${genap(h)}`);
+        su(`wm density ${Math.round(Number(dpi[1]) * skala)}`);
+        console.log(`[Layar] Resolusi ${w}x${h} -> ${genap(w)}x${genap(h)}`);
+    } catch (e) {
+        console.log("[Layar] Gagal mengubah resolusi: " + e.message);
+    }
+}
 
-    const dirs = [
-        `/data/data/${pkg}/cache`,
-        `/data/data/${pkg}/code_cache`,
-        `/data/data/${pkg}/app_webview/Default/Cache`,
-        `/sdcard/Android/data/${pkg}/cache`
-    ];
-    const quoted = dirs.map(dir => `'${dir}'`).join(" ");
-    // Hapus direktori cache saja; Android/Roblox akan membuatnya kembali bila diperlukan.
-    su(`for d in ${quoted}; do if [ -d "$d" ]; then rm -rf "$d"; fi; done`);
-    console.log(`[${acc.username}] 🧹 Cache Roblox dibersihkan.`);
+function pulihkanLayar() {
+    if (!load().layarDiubah) return;
+    try {
+        su("wm size reset");
+        su("wm density reset");
+        save({ ...load(), layarDiubah: false });
+        console.log("[Layar] Resolusi dikembalikan.");
+    } catch (e) {
+        console.log("[Layar] Gagal mengembalikan resolusi: " + e.message);
+    }
+}
+
+function matikanAplikasi() {
+    let aktif;
+    try { aktif = su("pm list packages -e").split(/\r?\n/).map(l => l.replace("package:", "").trim()); }
+    catch (e) { return console.log("[App] Gagal membaca daftar aplikasi: " + e.message); }
+    const mati = new Set(load().appDimatikan || []);
+    for (const pkg of APP_TIDAK_PERLU.filter(p => aktif.includes(p))) {
+        try {
+            su(`pm disable-user --user 0 ${pkg}`);
+            mati.add(pkg);
+            console.log("[App] Dimatikan: " + pkg);
+        } catch {
+            console.log("[App] Gagal mematikan: " + pkg);
+        }
+    }
+    save({ ...load(), appDimatikan: [...mati] });
+}
+
+function hidupkanAplikasi() {
+    const gagal = [];
+    for (const pkg of load().appDimatikan || []) {
+        try { su(`pm enable ${pkg}`); console.log("[App] Dihidupkan: " + pkg); }
+        catch { gagal.push(pkg); }
+    }
+    save({ ...load(), appDimatikan: gagal });
 }
 
 async function launch(acc, link, id) {
@@ -365,10 +410,6 @@ async function launch(acc, link, id) {
     try {
         // Force-stop hanya package milik akun ini, bukan seluruh aplikasi/client.
         su(`am force-stop ${acc.package}`);
-        await sleep(1500);
-        if (id !== run) return false;
-
-        clearRobloxCache(acc);
         await sleep(1500);
         if (id !== run) return false;
 
@@ -484,6 +525,11 @@ function cariTombolDiGrid(cropFile, offsetX, offsetY) {
 
 
 async function scan(accounts) {
+    // Auto press mati = OCR tidak dijalankan sama sekali.
+    if (!fitur("press")) {
+        for (const acc of accounts) { acc.captcha = false; acc.needsCheck = false; }
+        return;
+    }
     let work;
     try {
         work = fs.mkdtempSync(path.join(process.env.HOME, "rbx_tmp."));
@@ -746,6 +792,9 @@ async function start() {
     active = list;
     if (!list.length) { running = false; return console.log("[!] Tidak ada akun yang bisa dijalankan."); }
 
+    matikanAplikasi();
+    kecilkanLayar();
+
     for (const acc of list) acc.shiftOff = !harusJalan(acc);
     const awal = list.filter(a => !a.shiftOff);
     awal.forEach((acc, i) => Object.assign(acc, { slot: i, total: awal.length }));
@@ -837,6 +886,7 @@ function stop() {
         acc.needsCheck = false;
     }
     active = [];
+    pulihkanLayar();
     if (touchShell && !touchShell.killed) {
         touchShell.stdin.end();
         touchShell = null;
@@ -1174,7 +1224,13 @@ async function sambung() {
 // ---------- MULAI ----------
 //   node hub_user.js         -> cek dependensi, login, sambung ke admin
 //   node hub_user.js reset   -> hapus login tersimpan, tanya ulang
+//   node hub_user.js restore -> kembalikan resolusi dan aplikasi yang dimatikan
 async function mulai() {
+    if (process.argv[2] === "restore") {
+        pulihkanLayar();
+        hidupkanAplikasi();
+        return;
+    }
     cekDependensi();
     await siapkanLogin();
     await sambung();
@@ -1182,5 +1238,6 @@ async function mulai() {
 mulai();
 process.on("SIGINT", () => {
     if (touchShell && !touchShell.killed) touchShell.stdin.end();
+    pulihkanLayar();
     process.exit(0);
 });
