@@ -146,19 +146,11 @@ function inject(acc) {
         const sql = `.timeout 5000
 BEGIN;
 DELETE FROM cookies WHERE name='.ROBLOSECURITY';
-INSERT INTO cookies (
-  creation_utc, top_frame_site_key, host_key, name, value,
-  encrypted_value, path, expires_utc, is_secure, is_httponly,
-  last_access_utc, last_update_utc,
-  has_expires, is_persistent, priority, samesite,
-  source_scheme, source_port, is_same_party
-)
-VALUES (
-  ${now}, '', '.roblox.com', '.ROBLOSECURITY', '${value}',
-  X'', '/', ${expires}, 1, 1,
-  ${now}, ${now},
-  1, 1, 1, 0, 2, 443, 0
-);
+INSERT INTO cookies (creation_utc, top_frame_site_key, host_key, name, value,
+  encrypted_value, path, expires_utc, is_secure, is_httponly, last_access_utc,
+  has_expires, is_persistent, priority, samesite, source_scheme, source_port, is_same_party)
+VALUES (${now}, '', '.roblox.com', '.ROBLOSECURITY', '${value}',
+  X'', '/', ${expires}, 1, 1, ${now}, 1, 1, 1, 0, 2, 443, 0);
 COMMIT;
 `;
         execFileSync("sqlite3", ["-bail", tmp], { input: sql, stdio: "pipe" });
@@ -189,17 +181,7 @@ function screenSize() {
 // Posisi jendela disimpan clone (App Cloner) di preferences.
 // Ditulis saat Roblox mati, sebelum dibuka lagi.
 function arrange(acc) {
-    // Jangan mengasumsikan nama `${package}_preferences.xml`.
-    // Cari XML yang benar-benar menyimpan empat key posisi App Cloner.
-    // prefs.xml milik Roblox (berisi FFlag) tidak akan disentuh jika key ini tidak ada.
-    const dir = `/data/data/${acc.package}/shared_prefs`;
-    const keys = [
-        "app_cloner_current_window_left",
-        "app_cloner_current_window_top",
-        "app_cloner_current_window_right",
-        "app_cloner_current_window_bottom"
-    ];
-
+    const file = `/data/data/${acc.package}/shared_prefs/${acc.package}_preferences.xml`;
     let work;
     try {
         const [w, h] = screenSize();
@@ -211,43 +193,11 @@ function arrange(acc) {
         const y = Math.floor(acc.slot / cols) * ch;
         const pos = { left: x, top: y, right: x + cw, bottom: y + ch };
 
-        // Daftar file XML saja; file yang tidak ada dilewati.
-        const files = su(`find '${dir}' -maxdepth 1 -type f -name '*.xml' 2>/dev/null`)
-            .split(/\r?\n/)
-            .map(s => s.trim())
-            .filter(Boolean);
-
-        let file = null;
-        let xml = null;
-
-        for (const candidate of files) {
-            try {
-                const content = su(`cat '${candidate}'`);
-                if (keys.every(key => content.includes(`name="${key}"`))) {
-                    file = candidate;
-                    xml = content;
-                    break;
-                }
-            } catch {
-                // File tidak bisa dibaca: lanjutkan ke XML berikutnya.
-            }
-        }
-
-        if (!file) {
-            console.log(
-                `[${acc.username}] Setelan posisi App Cloner tidak ditemukan; ` +
-                `pengaturan jendela dilewati (Roblox tetap dilanjutkan).`
-            );
-            return;
-        }
-
+        let xml = su(`cat '${file}'`);
         for (const [side, value] of Object.entries(pos)) {
-            const re = new RegExp(
-                `(name="app_cloner_current_window_${side}"\\s+value=")-?\\d+(")`
-            );
+            const re = new RegExp(`(name="app_cloner_current_window_${side}" value=")-?\\d+(")`);
             if (!re.test(xml)) {
-                console.log(`[${acc.username}] Format posisi App Cloner tidak dikenali; pengaturan jendela dilewati.`);
-                return;
+                return console.log(`[${acc.username}] Setelan jendela belum ada. Buka dan geser jendelanya sekali.`);
             }
             xml = xml.replace(re, `$1${value}$2`);
         }
@@ -255,14 +205,11 @@ function arrange(acc) {
         work = fs.mkdtempSync(path.join(process.env.HOME, "rbx_tmp."));
         const tmp = path.join(work, "prefs.xml");
         fs.writeFileSync(tmp, xml + "\n", { mode: 0o600 });
-
-        // Menulis hanya ke file yang terbukti berisi keempat key posisi App Cloner.
-        // Tidak membuat file baru dan tidak menyentuh prefs.xml FFlag Roblox.
+        // cat > menjaga pemilik dan izin file asli
         su(`cat '${tmp}' > '${file}'`);
-        console.log(`[${acc.username}] Posisi jendela App Cloner diperbarui.`);
     } catch (e) {
         const detail = e.stderr?.toString().trim() || e.message;
-        console.log(`[${acc.username}] Gagal mengatur posisi jendela: ${detail.split("\n")[0]}`);
+        console.log(`[${acc.username}] Gagal rapikan: ${detail.split("\n")[0]}`);
     } finally {
         if (work) fs.rmSync(work, { recursive: true, force: true });
     }
