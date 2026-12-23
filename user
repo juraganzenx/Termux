@@ -18,7 +18,8 @@ const ANTI_AFK_INTERVAL = 5 * 60 * 1000; // double click tiap 5 menit
 const REJOIN_AFTER = 50000;    // rejoin jika di luar game selama 50 detik
 const JOIN_TIMEOUT = 50000;   // batas tunggu masuk game
 const PRESET_ULTRA = true; // false = grafik tidak diubah, trim tiap 2 menit
-const TRIM_INTERVAL = (PRESET_ULTRA ? 1 : 2) * 60 * 1000;
+const TRIM_INTERVAL = 5 * 60 * 1000; // terlalu sering justru boros CPU
+const FPS_DEFAULT = 30;
 const BATAS_TAHAN_MS = 20000;  // pengaman: lepas tahanan setelah 30 detik
 const RES_PENDEK = 360;                   // sisi pendek layar (px); naikkan ke 480/540 jika bermasalah
 // Aplikasi bawaan yang aman dimatikan (bisa dikembalikan: node hub_user.js restore)
@@ -57,6 +58,12 @@ function save(cfg) {
     fs.mkdirSync(BASE, { recursive: true, mode: 0o700 });
     fs.writeFileSync(CONFIG, JSON.stringify(cfg, null, 2), { mode: 0o600 });
 }
+
+// FPS cap dari panel atau "node hub_user.js fps 10"; dibatasi 5-240
+const bacaFps = v => {
+    const n = Math.round(Number(v));
+    return n >= 5 && n <= 240 ? n : null;
+};
 
 // ---------- ROBLOX API ----------
 async function api(url, cookie, body) {
@@ -227,6 +234,25 @@ function setStatus(acc, status) {
 }
 
 // ---------- PEMANTAUAN RAM ----------
+const pidDari = pkg => {
+    try { return su(`pidof ${pkg}`).split(/\s+/)[0] || null; } catch { return null; }
+};
+
+// Baca langsung dari /proc: jauh lebih ringan daripada "dumpsys meminfo".
+// ram = yang menempati RAM, swap = yang sudah dipindah ke zRAM.
+function memori(pkg) {
+    const pid = pidDari(pkg);
+    if (!pid) return null;
+    try {
+        const t = su(`cat /proc/${pid}/smaps_rollup 2>/dev/null || cat /proc/${pid}/status`);
+        const ambil = nama => Number(t.match(new RegExp(`^${nama}:\\s+(\\d+)`, "m"))?.[1] || 0);
+        const ram = ambil("Pss") || ambil("VmRSS");
+        const swap = ambil("SwapPss") || ambil("Swap") || ambil("VmSwap");
+        return ram ? { pid, ram: Math.round(ram / 1024), swap: Math.round(swap / 1024) } : null;
+    } catch {
+        return null;
+    }
+}
 const ramCache = { at: 0, value: null };
 const KB_TO_MB = 1024;
 
@@ -247,19 +273,7 @@ function readRamStats(accounts) {
 
     const clients = {};
     for (const acc of accounts) {
-        let usedKb = null;
-        try {
-            const output = su(`dumpsys meminfo ${acc.package}`);
-            const totalLine = output.split(/\r?\n/).find(line => /^\s*TOTAL(?:\s+PSS)?\s*:/i.test(line));
-            const match = totalLine?.match(/TOTAL(?:\s+PSS)?\s*:\s*([\d,]+)/i)
-                || output.match(/^\s*TOTAL\s+([\d,]+)/mi);
-            if (match) usedKb = Number(match[1].replace(/,/g, ""));
-        } catch {
-            // Client belum berjalan / package belum punya proses.
-        }
-        clients[acc.userId] = {
-            usedMb: usedKb === null ? null : Math.round(usedKb / KB_TO_MB)
-        };
+        clients[acc.userId] = { usedMb: memori(acc.package)?.ram ?? null };
     }
 
     const result = {
@@ -287,27 +301,34 @@ function isAllowedHubUrl(url) {
 // Meminta Roblox melepas memori yang tidak terpakai. Game tidak ditutup, data tidak dihapus.
 let trimLastAt = Date.now();
 
-function pssMb(pkg) {
-    try {
-        const m = su(`dumpsys meminfo ${pkg}`).match(/^\s*TOTAL(?:\s+PSS:)?\s+([\d,]+)/m);
-        return m ? Math.round(Number(m[1].replace(/,/g, "")) / KB_TO_MB) : null;
-    } catch {
-        return null;
+// Dicoba berurutan; yang pertama berhasil dipakai. Tidak semua ROM mendukung semuanya.
+const CARA_TRIM = [
+    ["compact", pkg => `am compact full ${pkg} 0`],           // Android 11+
+    ["compact", pkg => `am compact full ${pkg}`],
+    ["reclaim", (pkg, pid) => `echo all > /proc/${pid}/reclaim`], // hanya kernel tertentu
+    ["trim-memory", pkg => `am send-trim-memory ${pkg} RUNNING_CRITICAL`] // cuma "meminta"
+];
+
+function jalankanTrim(pkg, pid) {
+    for (const [nama, perintah] of CARA_TRIM) {
+        try {
+            const out = su(`${perintah(pkg, pid)} 2>&1`);
+            if (!/unknown|error|exception|denied|no such/i.test(out)) return nama;
+        } catch { /* coba cara berikutnya */ }
     }
+    return null;
 }
 
 async function trimRam(acc) {
     if (!running || acc.launching || acc.captcha || !acc.wasInGame) return;
-    const sebelum = pssMb(acc.package);
-    try {
-        su(`am send-trim-memory ${acc.package} RUNNING_CRITICAL`);
-    } catch (e) {
-        const detail = e.stderr?.toString().trim() || e.message;
-        return console.log(`[${acc.username}] Trim RAM gagal: ${detail.split("\n")[0]}`);
-    }
-    await sleep(3000);
-    const sesudah = pssMb(acc.package);
-    console.log(`[${acc.username}] Trim RAM: ${sebelum ?? "?"} MB -> ${sesudah ?? "?"} MB`);
+    const a = memori(acc.package);
+    if (!a) return;
+    const cara = jalankanTrim(acc.package, a.pid);
+    if (!cara) return console.log(`[${acc.username}] Trim RAM: tidak ada cara yang didukung HP ini.`);
+    await sleep(5000); // compact berjalan di belakang layar
+    const b = memori(acc.package);
+    console.log(`[${acc.username}] Trim (${cara}): RAM ${a.ram} -> ${b?.ram ?? "?"} MB, ` +
+        `zRAM ${a.swap} -> ${b?.swap ?? "?"} MB`);
 }
 
 // ---------- PRESET ULTRA LOW ----------
@@ -319,11 +340,16 @@ function presetUltra(acc) {
         const file = su(`find /data/data/${acc.package} -name 'GlobalBasicSettings_*.xml' ! -name '*Studio*'`).split("\n")[0];
         if (!file) return console.log(`[${acc.username}] Preset: file setelan grafik tidak ditemukan.`);
         let xml = su(`cat '${file}'`);
-        const nilai = { SavedQualityLevel: 1, GraphicsQualityLevel: 1, FramerateCap: 30, MasterVolume: 0 };
+        const fps = bacaFps(load().fpsCap) ?? FPS_DEFAULT;
+        const nilai = { SavedQualityLevel: 1, GraphicsQualityLevel: 1, FramerateCap: fps, MasterVolume: 0 };
         const diubah = [];
         for (const [nama, v] of Object.entries(nilai)) {
             const re = new RegExp(`(name="${nama}">)[^<]*(<)`);
-            if (re.test(xml)) { xml = xml.replace(re, `$1${v}$2`); diubah.push(nama); }
+            if (re.test(xml)) { xml = xml.replace(re, `$1${v}$2`); diubah.push(`${nama}=${v}`); }
+            else if (nama === "FramerateCap" && xml.includes("</Properties>")) {
+                xml = xml.replace("</Properties>", `<int name="FramerateCap">${v}</int>\n</Properties>`);
+                diubah.push(`${nama}=${v} (ditambahkan)`);
+            }
         }
         work = fs.mkdtempSync(path.join(process.env.HOME, "rbx_tmp."));
         const tmp = path.join(work, "settings.xml");
@@ -1034,6 +1060,7 @@ function state() {
     const ram = readRamStats(cfg.accounts);
     return {
         running,
+        fps: bacaFps(cfg.fpsCap) ?? FPS_DEFAULT,
         server: cfg.server?.type || "belum diisi",
         features: Object.fromEntries(Object.keys(FITUR).map(k => [
             k, k === "antiAfk" || k === "shift" ? cfg.features?.[k] === true : cfg.features?.[k] !== false
@@ -1160,6 +1187,7 @@ function terapkanSettings(s) {
     cfg.features = s.features || {};
     cfg.shift = s.shift || null;
     cfg.settingsV = s.v;
+    cfg.fpsCap = bacaFps(s.fps) ?? cfg.fpsCap;
     save(cfg);
     settingsV = s.v;
     console.log("[Admin] Pengaturan server, fitur, dan shift diperbarui.");
@@ -1225,11 +1253,18 @@ async function sambung() {
 //   node hub_user.js         -> cek dependensi, login, sambung ke admin
 //   node hub_user.js reset   -> hapus login tersimpan, tanya ulang
 //   node hub_user.js restore -> kembalikan resolusi dan aplikasi yang dimatikan
+//   node hub_user.js fps 10  -> atur FPS cap (5-240), berlaku saat Roblox dibuka berikutnya
 async function mulai() {
     if (process.argv[2] === "restore") {
         pulihkanLayar();
         hidupkanAplikasi();
         return;
+    }
+    if (process.argv[2] === "fps") {
+        const fps = bacaFps(process.argv[3]);
+        if (!fps) return console.log("Pakai: node hub_user.js fps <5-240>");
+        save({ ...load(), fpsCap: fps });
+        return console.log(`FPS cap disimpan: ${fps}. Stop lalu Mulai lagi dari panel.`);
     }
     cekDependensi();
     await siapkanLogin();
