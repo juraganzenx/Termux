@@ -65,6 +65,12 @@ const bacaFps = v => {
     return n >= 5 && n <= 240 ? n : null;
 };
 
+// Sisi pendek layar (px) dari panel atau "node hub_user.js res 240"; 200 = batas bawah Android
+const bacaRes = v => {
+    const n = Math.round(Number(v));
+    return n >= 200 && n <= 1080 ? n : null;
+};
+
 // ---------- ROBLOX API ----------
 async function api(url, cookie, body) {
     const headers = { Cookie: ".ROBLOSECURITY=" + cookie };
@@ -371,7 +377,7 @@ function kecilkanLayar() {
         const dpi = su("wm density").match(/Physical density:\s*(\d+)/);
         if (!size || !dpi) return console.log("[Layar] Ukuran layar tidak terbaca, resolusi tidak diubah.");
         const w = Number(size[1]), h = Number(size[2]);
-        const skala = RES_PENDEK / Math.min(w, h);
+        const skala = (bacaRes(load().resPendek) ?? RES_PENDEK) / Math.min(w, h);
         if (skala >= 1) return;
         const genap = n => Math.round(n * skala / 2) * 2;
         save({ ...load(), layarDiubah: true });
@@ -1061,6 +1067,7 @@ function state() {
     return {
         running,
         fps: bacaFps(cfg.fpsCap) ?? FPS_DEFAULT,
+        res: bacaRes(cfg.resPendek) ?? RES_PENDEK,
         server: cfg.server?.type || "belum diisi",
         features: Object.fromEntries(Object.keys(FITUR).map(k => [
             k, k === "antiAfk" || k === "shift" ? cfg.features?.[k] === true : cfg.features?.[k] !== false
@@ -1188,6 +1195,7 @@ function terapkanSettings(s) {
     cfg.shift = s.shift || null;
     cfg.settingsV = s.v;
     cfg.fpsCap = bacaFps(s.fps) ?? cfg.fpsCap;
+    cfg.resPendek = bacaRes(s.res) ?? cfg.resPendek;
     save(cfg);
     settingsV = s.v;
     console.log("[Admin] Pengaturan server, fitur, dan shift diperbarui.");
@@ -1254,11 +1262,18 @@ async function sambung() {
 //   node hub_user.js reset   -> hapus login tersimpan, tanya ulang
 //   node hub_user.js restore -> kembalikan resolusi dan aplikasi yang dimatikan
 //   node hub_user.js fps 10  -> atur FPS cap (5-240), berlaku saat Roblox dibuka berikutnya
+//   node hub_user.js res 240 -> atur sisi pendek layar (200-1080), berlaku saat Mulai
 async function mulai() {
     if (process.argv[2] === "restore") {
         pulihkanLayar();
         hidupkanAplikasi();
         return;
+    }
+    if (process.argv[2] === "res") {
+        const res = bacaRes(process.argv[3]);
+        if (!res) return console.log("Pakai: node hub_user.js res <200-1080>");
+        save({ ...load(), resPendek: res });
+        return console.log(`Resolusi disimpan: ${res}. Stop lalu Mulai lagi dari panel.`);
     }
     if (process.argv[2] === "fps") {
         const fps = bacaFps(process.argv[3]);
