@@ -146,11 +146,19 @@ function inject(acc) {
         const sql = `.timeout 5000
 BEGIN;
 DELETE FROM cookies WHERE name='.ROBLOSECURITY';
-INSERT INTO cookies (creation_utc, top_frame_site_key, host_key, name, value,
-  encrypted_value, path, expires_utc, is_secure, is_httponly, last_access_utc,
-  has_expires, is_persistent, priority, samesite, source_scheme, source_port, is_same_party)
-VALUES (${now}, '', '.roblox.com', '.ROBLOSECURITY', '${value}',
-  X'', '/', ${expires}, 1, 1, ${now}, 1, 1, 1, 0, 2, 443, 0);
+INSERT INTO cookies (
+  creation_utc, top_frame_site_key, host_key, name, value,
+  encrypted_value, path, expires_utc, is_secure, is_httponly,
+  last_access_utc, last_update_utc,
+  has_expires, is_persistent, priority, samesite,
+  source_scheme, source_port, is_same_party
+)
+VALUES (
+  ${now}, '', '.roblox.com', '.ROBLOSECURITY', '${value}',
+  X'', '/', ${expires}, 1, 1,
+  ${now}, ${now},
+  1, 1, 1, 0, 2, 443, 0
+);
 COMMIT;
 `;
         execFileSync("sqlite3", ["-bail", tmp], { input: sql, stdio: "pipe" });
