@@ -923,8 +923,11 @@ async function refresh() {
     }
     if (!d) { $("list").replaceChildren(); $("log").textContent = ""; $("info").textContent = "HP offline."; throw 0; }
     const fmtRam = mb => mb == null ? "Tidak tersedia" : mb.toLocaleString("id-ID") + " MB";
+    const fmtCpu = value => value == null || !Number.isFinite(Number(value))
+      ? "Tidak tersedia" : Number(value).toFixed(1) + "%";
     $("info").textContent = (d.running ? "Berjalan" : "Berhenti") + " | Server: " + d.server
       + (d.fps ? " | FPS " + d.fps + ", resolusi " + d.res : "")
+      + " | CPU device: " + fmtCpu(d.cpu?.usagePercent)
       + " | RAM device: " + fmtRam(d.ram?.usedMb) + " terpakai / "
       + fmtRam(d.ram?.availableMb) + " tersedia / " + fmtRam(d.ram?.totalMb) + " total";
     $("list").replaceChildren(...d.accounts.map(a => {
