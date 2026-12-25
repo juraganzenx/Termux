@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // ROBLOX HUB - SCRIPT ENGINE (jalan di HP, Termux + root, Node 18+)
-// HP ini hanya mesin: daftar akun dikirim panel admin (jumlah per HP mengikuti setting Split di panel).
+// HP ini hanya mesin: daftar akun dikirim panel admin (maksimal 8 per HP, split 4x2).
 
 const fs = require("fs");
 const path = require("path");
@@ -10,8 +10,8 @@ const { execFileSync, spawn } = require("child_process");
 const BASE = path.join(process.env.HOME, ".roblox_dashboard");
 const CONFIG = path.join(BASE, "config.json");
 
-// Slot 1 = clienu, slot 2 = clienv, dst. Jumlah slot diatur di panel (Split).
-const jumlahSlot = () => load().split || 6;
+// Slot 1 = clienu, slot 2 = clienv, dst. Satu HP = 8 slot tetap.
+const SLOT = 8;
 const PACKAGES = [..."uvwxyzsrqp"].map(c => "com.roblox.clien" + c);
 const INV_PORT = Number(process.env.INV_PORT) || 3001; // script Lua mengirim data ke sini
 
@@ -202,7 +202,7 @@ function arrange(acc) {
     let work;
     try {
         const [w, h] = screenSize();
-        const cols = Math.ceil(Math.sqrt(acc.total));
+        const cols = Math.ceil(acc.total / 2);
         const rows = Math.ceil(acc.total / cols);
         const cw = Math.floor(w / cols);
         const ch = Math.floor(h / rows);
@@ -238,7 +238,7 @@ let antiAfkLastAt = Date.now();
 async function doubleClickClient(acc) {
     if (!running || acc.launching || acc.captcha || !acc.wasInGame) return false;
     const [w, h] = screenSize();
-    const cols = Math.ceil(Math.sqrt(acc.total));
+    const cols = Math.ceil(acc.total / 2);
     const rows = Math.ceil(acc.total / cols);
     const cw = Math.floor(w / cols);
     const ch = Math.floor(h / rows);
@@ -589,7 +589,7 @@ async function scan(accounts) {
         const [w, h] = screenSize();
 
         for (const acc of accounts) {
-            const cols = Math.ceil(Math.sqrt(acc.total));
+            const cols = Math.ceil(acc.total / 2);
             const rows = Math.ceil(acc.total / cols);
 
             const cw = Math.floor(w / cols);
@@ -788,9 +788,8 @@ async function sinkron(id) {
     for (const c of daftar) {
         if (id !== run) return;
         let acc = aktif.get(c.userId);
-        if (acc) acc.total = jumlahSlot();
         if (!acc) {
-            acc = { ...c, total: jumlahSlot(), shiftOff: true };
+            acc = { ...c, total: SLOT, shiftOff: true };
             aktif.set(c.userId, acc);
             try { await whoami(acc.cookie); }
             catch (e) {
@@ -918,7 +917,7 @@ function stop() {
 // Daftar akun terbaru dari panel. Akun yang dicabut atau pindah slot langsung ditutup.
 function terapkanAkun(akun, akunV) {
     const cfg = load();
-    const baru = akun.filter(a => a.slot >= 0 && a.slot < jumlahSlot()).map(a => {
+    const baru = akun.filter(a => a.slot >= 0 && a.slot < SLOT).map(a => {
         const lama = cfg.accounts.find(x => x.userId === a.userId);
         const pkg = PACKAGES[a.slot];
         return { ...a, package: pkg, injected: !!lama?.injected && lama.cookie === a.cookie && lama.package === pkg };
@@ -928,7 +927,7 @@ function terapkanAkun(akun, akunV) {
         if (PACKAGES.includes(lama.package) && (!b || b.package !== lama.package || b.cookie !== lama.cookie)) tutup(lama.package);
     }
     save({ ...cfg, accounts: baru, akunV });
-    console.log(`[Admin] Daftar akun diperbarui: ${baru.length}/${jumlahSlot()} slot terisi.`);
+    console.log(`[Admin] Daftar akun diperbarui: ${baru.length}/${SLOT} slot terisi.`);
 }
 
 // ---------- DATA DARI SCRIPT LUA ----------
@@ -1124,7 +1123,6 @@ let settingsV = 0;
 function terapkanSettings(s) {
     const cfg = load();
     cfg.server = s.server || null;
-    cfg.split = s.split || 6;
     cfg.features = s.features || {};
     cfg.script = s.script || null;
     cfg.shift = s.shift || null;
