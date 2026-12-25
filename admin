@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // ROBLOX HUB - SCRIPT ADMIN (panel web + user + server, Termux, Node 18+)
-// Tidak menjalankan Roblox sendiri. Admin mengatur user, server, dan memantau semua HP user.
+// Tidak menjalankan Roblox sendiri. Akun Roblox disimpan di sini lalu dibagi otomatis ke HP engine (6 slot per HP).
 
 const fs = require("fs");
 const path = require("path");
@@ -27,7 +27,9 @@ function load() {
 
 function save(cfg) {
     fs.mkdirSync(BASE, { recursive: true, mode: 0o700 });
-    fs.writeFileSync(CONFIG, JSON.stringify(cfg, null, 2), { mode: 0o600 });
+    // tulis ke file sementara dulu supaya config (berisi cookie) tidak rusak kalau proses mati di tengah
+    fs.writeFileSync(CONFIG + ".tmp", JSON.stringify(cfg, null, 2), { mode: 0o600 });
+    fs.renameSync(CONFIG + ".tmp", CONFIG);
 }
 
 // ---------- LOGIN & PERAN ----------
@@ -150,7 +152,7 @@ function kelolaUser(nama, body, me, token) {
                 username: u.username,
                 role: u.role,
                 maxHp: u.maxHp ?? null,
-                hp: [...agents.values()].filter(a => a.owner === u.username).length
+                hp: Object.values(cfg.devices || {}).filter(d => d.owner === u.username).length
             }))
         };
     }
@@ -180,7 +182,11 @@ function kelolaUser(nama, body, me, token) {
         }
         cfg.users = cfg.users.filter(u => u !== target);
         if (cfg.userSettings) delete cfg.userSettings[target.username];
-        for (const [id, a] of agents) if (a.owner === target.username) agents.delete(id);
+        for (const [id, d] of Object.entries(cfg.devices || {})) {
+            if (d.owner === target.username) { delete cfg.devices[id]; agents.delete(id); }
+        }
+        delete cfg.akun?.[target.username];
+        delete cfg.inv?.[target.username];
         save(cfg);
         tutupSesi(target.username);
         return { message: "User " + target.username + " dihapus." };
@@ -270,9 +276,56 @@ function tunnel() {
 // ---------- PENGATURAN PER USER (hanya berlaku untuk HP milik user itu) ----------
 const FITUR_DEFAULT = { notif: true, rejoin: true, press: true, antiAfk: false, shift: false, trim: true };
 
+// ---------- SCRIPT DI DALAM GAME (file 1MAIN) ----------
+// Daftar script dan setelan bawaannya. Panel membuat formnya dari daftar ini.
+const SCRIPTS = [
+    {"id": "story", "grup": "Farm", "judul": "Story & Raid", "ket": "Story, lalu Raid Gun, lalu Raid Golem", "on": true, "fields": [{"k": "minLevel", "label": "Level minimal mulai", "type": "number", "def": 10, "min": 1, "max": 999}, {"k": "heroLevel", "label": "Level Flamemask & Tempest untuk Raid Gun", "type": "number", "def": 60, "min": 1, "max": 999}, {"k": "tier2Level", "label": "Level untuk Raid tier 2", "type": "number", "def": 81, "min": 1, "max": 999}, {"k": "lionessLevel", "label": "Level Lioness untuk Golem", "type": "number", "def": 60, "min": 1, "max": 999}, {"k": "lionessValue", "label": "Value Lioness untuk Golem", "type": "number", "def": 0, "min": 0, "max": 99}, {"k": "expStep", "label": "Ulangi story tiap kenaikan EXP", "type": "number", "def": 24, "min": 1, "max": 100000}, {"k": "golemPlayers", "label": "Start Golem jika pemain", "type": "number", "def": 4, "min": 1, "max": 10}, {"k": "golemInterval", "label": "Jeda Golem (detik)", "type": "number", "def": 10, "min": 3, "max": 600}]},
+    {"id": "tutorial", "grup": "Farm", "judul": "Skip tutorial", "ket": "Sekali setiap masuk game", "on": true, "fields": []},
+    {"id": "summon", "grup": "Hero", "judul": "Auto summon", "ket": "Summon hero target sampai value tercapai", "on": true, "fields": [{"k": "heroes", "label": "Hero target (pisahkan koma)", "type": "text", "def": "flamemask, tempest"}, {"k": "target", "label": "Value target", "type": "number", "def": 5, "min": 1, "max": 99}, {"k": "minGems", "label": "Sisakan gems (berhenti di bawah)", "type": "number", "def": 12000, "min": 0, "max": 100000000}, {"k": "maxLevel", "label": "Berhenti di level (0 = tanpa batas)", "type": "number", "def": 0, "min": 0, "max": 999}, {"k": "normal", "label": "Lanjut summon normal setelah target tercapai", "type": "bool", "def": true}, {"k": "interval", "label": "Jeda (detik)", "type": "number", "def": 0.5, "min": 0.3, "max": 60}]},
+    {"id": "team", "grup": "Hero", "judul": "Auto pilih team", "ket": "Prioritas, lalu rarity dan ATK", "on": true, "fields": [{"k": "priority", "label": "Urutan prioritas (pisahkan koma)", "type": "text", "def": "lioness, tempest, flamemask, scientist, thunder, boar"}, {"k": "lionessLevel", "label": "Lioness solo mulai level", "type": "number", "def": 60, "min": 1, "max": 999}, {"k": "lionessValue", "label": "Lioness solo mulai value", "type": "number", "def": 5, "min": 0, "max": 99}, {"k": "interval", "label": "Jeda (detik)", "type": "number", "def": 10, "min": 1, "max": 3600}]},
+    {"id": "lioness", "grup": "Hero", "judul": "Auto use Lioness", "ket": "Pakai Lioness dari Bag sampai value target", "on": true, "fields": [{"k": "target", "label": "Value target", "type": "number", "def": 1, "min": 1, "max": 99}, {"k": "interval", "label": "Jeda (detik)", "type": "number", "def": 30, "min": 1, "max": 3600}]},
+    {"id": "upgradehero", "grup": "Hero", "judul": "Upgrade hero +", "ket": "Pakai semua dupe", "on": true, "fields": [{"k": "interval", "label": "Jeda (detik)", "type": "number", "def": 5, "min": 1, "max": 3600}]},
+    {"id": "awaken", "grup": "Hero", "judul": "Auto awaken", "ket": "Legendary ke atas, selain Secret", "on": true, "fields": [{"k": "interval", "label": "Jeda (detik)", "type": "number", "def": 5, "min": 1, "max": 3600}]},
+    {"id": "bestgear", "grup": "Gear", "judul": "Pasang gear terbaik", "ket": "ATK tertinggi untuk team aktif", "on": true, "fields": [{"k": "interval", "label": "Jeda (detik)", "type": "number", "def": 10, "min": 1, "max": 3600}]},
+    {"id": "upgradegear", "grup": "Gear", "judul": "Upgrade gear", "ket": "Gear milik team aktif", "on": true, "fields": [{"k": "interval", "label": "Jeda (detik)", "type": "number", "def": 5, "min": 1, "max": 3600}]},
+    {"id": "sellgear", "grup": "Gear", "judul": "Auto sell gear", "ket": "Salvage tidak bisa dibatalkan", "on": true, "fields": [{"k": "jualSampai", "label": "Jual semua sampai rarity (0-3)", "type": "number", "def": 3, "min": 0, "max": 3}, {"k": "simpanLegend", "label": "Simpan rarity 4 per nama", "type": "number", "def": 10, "min": 0, "max": 1000}, {"k": "batch", "label": "Jual per berapa item", "type": "number", "def": 30, "min": 1, "max": 100}, {"k": "interval", "label": "Jeda (detik)", "type": "number", "def": 10, "min": 1, "max": 3600}]},
+    {"id": "quest", "grup": "Reward", "judul": "Claim quest", "ket": "Claim semua", "on": true, "fields": [{"k": "interval", "label": "Jeda (detik)", "type": "number", "def": 5, "min": 1, "max": 3600}]},
+    {"id": "code", "grup": "Reward", "judul": "Claim code", "ket": "Redeem daftar kode berulang", "on": true, "fields": [{"k": "codes", "label": "Kode (pisahkan koma atau baris)", "type": "area", "def": "310KCCU, 200KCCU, 150KCCU, 100KCCU, 50KCCU, 40KCCU, 60KCCU, CONTRACTQUEEN"}, {"k": "jeda", "label": "Jeda antar kode (detik)", "type": "number", "def": 5, "min": 1, "max": 600}, {"k": "interval", "label": "Ulangi daftar tiap (detik)", "type": "number", "def": 600, "min": 10, "max": 86400}]},
+    {"id": "trade", "grup": "Trade", "judul": "Auto trade barang", "ket": "Kirim item Bag ke akun tujuan", "on": false, "fields": [{"k": "target", "label": "Username tujuan", "type": "text", "def": "ottoko_store"}, {"k": "tradeId", "label": "User ID tujuan", "type": "text", "def": "10020183324"}, {"k": "itemType", "label": "Tipe item", "type": "text", "def": "egg"}, {"k": "items", "label": "Item (pisahkan koma)", "type": "text", "def": "sc_lioness, sc_herox, sc_moonfang, sc_soulking"}, {"k": "ask", "label": "Kirim request", "type": "bool", "def": true}, {"k": "yes", "label": "Auto terima", "type": "bool", "def": true}, {"k": "add", "label": "Masukkan item", "type": "bool", "def": true}, {"k": "ready", "label": "Auto ready", "type": "bool", "def": true}, {"k": "interval", "label": "Jeda (detik)", "type": "number", "def": 7, "min": 1, "max": 3600}]},
+    {"id": "low", "grup": "Sistem", "judul": "Setting grafik low", "ket": "Setelan game ringan", "on": true, "fields": [{"k": "sbAuto", "label": "Auto SB", "type": "bool", "def": true}, {"k": "cutin", "label": "Cut-in", "type": "bool", "def": false}, {"k": "flash", "label": "Flash", "type": "bool", "def": false}, {"k": "fx", "label": "Level FX", "type": "number", "def": 1, "min": 0, "max": 3}, {"k": "nums", "label": "Damage number", "type": "bool", "def": false}, {"k": "speed", "label": "Game speed", "type": "number", "def": 3, "min": 1, "max": 3}, {"k": "raidAuto", "label": "Raid auto", "type": "bool", "def": true}]},
+    {"id": "antiafk", "grup": "Sistem", "judul": "Anti AFK", "ket": "Dari dalam game", "on": true, "fields": [{"k": "interval", "label": "Jeda (detik)", "type": "number", "def": 120, "min": 30, "max": 1000}]},
+    {"id": "inventory", "grup": "Sistem", "judul": "Kirim inventory", "ket": "Data untuk tab Inventory", "on": true, "fields": [{"k": "items", "label": "Item yang dihitung (pisahkan koma)", "type": "text", "def": "sc_lioness, sc_herox, sc_moonfang, sc_soulking"}, {"k": "interval", "label": "Jeda (detik)", "type": "number", "def": 30, "min": 10, "max": 600}]}
+];
+
+function setelanScript(simpan = {}) {
+    return Object.fromEntries(SCRIPTS.map(sc => {
+        const u = simpan[sc.id] || {};
+        return [sc.id, { on: u.on ?? sc.on, ...Object.fromEntries(sc.fields.map(f => [f.k, u[f.k] ?? f.def])) }];
+    }));
+}
+
+function setScript(username, { id, on, values }) {
+    const sc = SCRIPTS.find(x => x.id === id);
+    if (!sc) throw new Error("Script tidak dikenal.");
+    const baru = {};
+    if (on !== undefined) baru.on = !!on;
+    for (const f of sc.fields) {
+        const v = values?.[f.k];
+        if (v === undefined) continue;
+        if (f.type === "bool") baru[f.k] = !!v;
+        else if (f.type === "number") {
+            const n = Number(v);
+            if (String(v).trim() === "" || !Number.isFinite(n) || n < f.min || n > f.max) throw new Error(`${f.label}: isi angka ${f.min}-${f.max}.`);
+            baru[f.k] = n;
+        } else baru[f.k] = String(v).slice(0, 1000);
+    }
+    ubahSettings(username, s => { s.script = { ...s.script, [id]: { ...s.script?.[id], ...baru } }; });
+    return sc.judul + (on === undefined ? ": setelan disimpan." : on ? " dinyalakan." : " dimatikan.");
+}
+
 function settingsHub(username) {
     const s = (load().userSettings || {})[username] || {};
-    return { v: s.v || 1, fps: s.fps || null, res: s.res || null, server: s.server || null, shift: normShift(s.shift), features: { ...FITUR_DEFAULT, ...(s.features || {}) } };
+    return { v: s.v || 1, fps: s.fps || null, res: s.res || null, server: s.server || null, shift: normShift(s.shift), script: setelanScript(s.script), features: { ...FITUR_DEFAULT, ...(s.features || {}) } };
 }
 
 function ubahSettings(username, fn) {
@@ -439,50 +492,213 @@ async function aksiHub(nama, body, username) {
     if (nama === "fitur") return setFitur(username, body);
     if (nama === "shift") return setShift(username, body);
     if (nama === "grafik") return setGrafik(username, body);
+    if (nama === "script") return setScript(username, body);
     throw new Error("Aksi tidak dikenal.");
 }
 
-// ---------- HP USER ----------
-// HP user melapor lewat login; disimpan di memori saja. Setiap HP milik satu user.
-const agents = new Map();
-const online = a => a && Date.now() - a.seen < 15000;
-let nomor = 0;
+// ---------- AKUN & HP ENGINE ----------
+// HP hanya mesin. Akun milik user disimpan di sini dan dibagi ke HP milik user itu:
+// HP pertama diisi sampai 6, sisanya ke HP berikutnya. Akun yang sudah dapat slot tidak dipindah-pindah.
+const SLOT = 6;
+const agents = new Map();   // id HP -> { state, seen, rejoin: [] } (status langsung, di memori)
+const invDilihat = new Map(); // userId -> waktu laporan inventory terakhir
+const online = id => { const a = agents.get(id); return !!a && Date.now() - a.seen < 15000; };
 
-function lapor(me, { id, name, state, results, events, v }) {
+const hpMilik = (cfg, owner) => Object.entries(cfg.devices || {})
+    .filter(([, d]) => d.owner === owner)
+    .sort((a, b) => a[1].createdAt - b[1].createdAt);
+
+function bagiAkun(cfg, owner) {
+    const list = cfg.akun?.[owner] || [];
+    for (const a of list) if (a.device && !cfg.devices?.[a.device]) { delete a.device; delete a.slot; }
+    for (const a of list) {
+        if (a.device) continue;
+        for (const [id] of hpMilik(cfg, owner)) {
+            if (!online(id)) continue;
+            const terpakai = new Set(list.filter(x => x.device === id).map(x => x.slot));
+            const slot = [...Array(SLOT).keys()].find(i => !terpakai.has(i));
+            if (slot !== undefined) { a.device = id; a.slot = slot; break; }
+        }
+    }
+}
+
+const semuaAkun = cfg => Object.values(cfg.akun || {}).flat();
+const setelanUser = (cfg, owner) => (cfg.userSettings ||= {})[owner] ||= { v: 1, server: null, features: {} };
+
+const bulat = v => Number.isFinite(Number(v)) ? Math.max(0, Math.floor(Number(v))) : 0;
+
+function simpanInventory(cfg, owner, inv) {
+    const punya = new Set((cfg.akun?.[owner] || []).map(a => String(a.userId)));
+    for (const [uid, d] of Object.entries(inv || {})) {
+        if (!punya.has(uid) || !d) continue;
+        const items = Object.fromEntries(Object.entries(d.items || {})
+            .filter(([k]) => /^[\w-]{1,40}$/.test(k)).slice(0, 50).map(([k, v]) => [k, bulat(v)]));
+        const baru = { gems: bulat(d.gems), level: bulat(d.level), items };
+        const lama = ((cfg.inv ||= {})[owner] ||= {})[uid];
+        invDilihat.set(uid, Date.now());
+        if (lama && JSON.stringify({ gems: lama.gems, level: lama.level, items: lama.items }) === JSON.stringify(baru)) continue;
+        cfg.inv[owner][uid] = { ...baru, at: Date.now() };
+    }
+}
+
+function lapor(me, { id, name, state, events, inv, impor, av, v }) {
     if (!/^\w+$/.test(id || "")) throw new Error("ID tidak valid.");
-    let a = agents.get(id);
-    if (a && a.owner !== me.username) throw new Error("ID perangkat ini dipakai user lain.");
+    const owner = me.username;
+    const cfg = load();
+    const sebelum = JSON.stringify(cfg);
+    let d = (cfg.devices ||= {})[id];
+    if (d && d.owner !== owner) throw new Error("ID perangkat ini dipakai user lain.");
     if (me.maxHp != null) {
-        // HP urutan pertama (sesuai waktu daftar) yang boleh jalan; HP baru atau kelebihan ditolak
-        const milik = [...agents].filter(([, x]) => x.owner === me.username).map(([k]) => k);
-        const urutan = a ? milik.indexOf(id) : milik.length;
+        const milik = hpMilik(cfg, owner).map(([k]) => k);
+        const urutan = d ? milik.indexOf(id) : milik.length;
         if (urutan >= me.maxHp) {
             throw Object.assign(new Error("Batas HP tercapai (" + me.maxHp + " HP). Hapus HP yang tidak dipakai di panel, atau minta admin menaikkan batas."), { status: 403 });
         }
     }
-    if (!a) { a = { queue: [], waiting: new Map(), owner: me.username }; agents.set(id, a); }
-    Object.assign(a, { name: String(name || "HP").slice(0, 30), state, seen: Date.now() });
-    for (const r of results || []) a.waiting.get(r.n)?.(r);
-    for (const e of (events || []).slice(0, 20)) {
-        kirimNotif(a.owner, `[${a.name} | ${a.owner}] ${String(e.text || "").slice(0, 300)}`);
+    if (!d) d = cfg.devices[id] = { owner, createdAt: Date.now(), jalan: cfg.userSettings?.[owner]?.run !== false };
+    d.name = String(name || "HP").slice(0, 30);
+    let live = agents.get(id);
+    if (!live) agents.set(id, live = { rejoin: [] });
+    Object.assign(live, { state, seen: Date.now() });
+
+    // Pindahan dari versi lama: akun yang tadinya tersimpan di HP diambil alih panel.
+    for (const x of (Array.isArray(impor) ? impor : []).slice(0, 20)) {
+        if (!x?.cookie || !Number.isSafeInteger(x.userId) || semuaAkun(cfg).some(a => a.userId === x.userId)) continue;
+        const list = (cfg.akun ||= {})[owner] ||= [];
+        const acc = { userId: x.userId, username: String(x.username), cookie: String(x.cookie) };
+        if (x.slot >= 0 && x.slot < SLOT && !list.some(a => a.device === id && a.slot === x.slot)) {
+            Object.assign(acc, { device: id, slot: x.slot });
+        }
+        list.push(acc);
     }
-    const st = settingsHub(a.owner);
-    return { commands: a.queue.splice(0), settings: v !== st.v ? st : undefined };
+
+    bagiAkun(cfg, owner);
+    simpanInventory(cfg, owner, inv);
+    if (JSON.stringify(cfg) !== sebelum) save(cfg);
+
+    for (const e of (events || []).slice(0, 20)) {
+        kirimNotif(owner, `[${d.name} | ${owner}] ${String(e.text || "").slice(0, 300)}`);
+    }
+    const akun = (cfg.akun?.[owner] || []).filter(a => a.device === id)
+        .map(({ userId, username, cookie, slot }) => ({ userId, username, cookie, slot }));
+    const akunV = crypto.createHash("sha1").update(JSON.stringify(akun)).digest("hex");
+    const st = settingsHub(owner);
+    return {
+        jalan: d.jalan !== false,
+        rejoin: live.rejoin.splice(0),
+        akunV,
+        akun: av !== akunV ? akun : undefined,
+        settings: v !== st.v ? st : undefined
+    };
 }
 
-function perintah(a, cmd, body) {
-    if (!online(a)) throw new Error("HP itu sedang offline.");
-    const n = ++nomor;
-    return new Promise((resolve, reject) => {
-        const selesai = () => {
-            clearTimeout(timer);
-            a.waiting.delete(n);
-            a.queue = a.queue.filter(c => c.n !== n);
-        };
-        const timer = setTimeout(() => { selesai(); reject(new Error(`${a.name} belum menjawab, cek lagi statusnya.`)); }, 90000);
-        a.waiting.set(n, r => { selesai(); r.ok ? resolve({ message: r.message }) : reject(new Error(r.message)); });
-        a.queue.push({ n, cmd, body });
+async function tambahAkun(owner, text) {
+    const lines = String(text || "").split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+    if (!lines.length) throw new Error("Paste data akun dulu.");
+    const parsed = lines.map((line, i) => {
+        const first = line.indexOf(":");
+        const second = line.indexOf(":", first + 1);
+        if (first < 1 || second < 0 || second === line.length - 1) {
+            throw new Error(`Format baris ${i + 1} salah. Gunakan username:password:cookie`);
+        }
+        const username = line.slice(0, first).trim();
+        const cookie = line.slice(second + 1).trim().replace(/^\.ROBLOSECURITY=/, "").replace(/^["']|["';]+$/g, "");
+        if (!username || !cookie) throw new Error(`Data baris ${i + 1} tidak lengkap.`);
+        return { username, cookie };
     });
+
+    // Verifikasi seluruh cookie sebelum menyimpan
+    const hasil = [];
+    for (const [i, item] of parsed.entries()) {
+        try {
+            const res = await fetch("https://users.roblox.com/v1/users/authenticated", {
+                headers: { Cookie: ".ROBLOSECURITY=" + item.cookie }, signal: AbortSignal.timeout(10000)
+            });
+            if (!res.ok) throw new Error("HTTP " + res.status);
+            const u = await res.json();
+            hasil.push({ userId: u.id, username: u.name, cookie: item.cookie });
+        } catch {
+            throw new Error(`Cookie baris ${i + 1} (${item.username}) gagal diverifikasi.`);
+        }
+    }
+
+    const cfg = load();
+    const list = (cfg.akun ||= {})[owner] ||= [];
+    for (const baru of hasil) {
+        const pemilik = Object.keys(cfg.akun).find(k => cfg.akun[k].some(a => a.userId === baru.userId));
+        if (pemilik && pemilik !== owner) throw new Error(baru.username + " sudah dipakai user lain.");
+        const lama = list.find(a => a.userId === baru.userId);
+        if (lama) Object.assign(lama, baru); else list.push(baru);
+    }
+    bagiAkun(cfg, owner);
+    save(cfg);
+    const antre = list.filter(a => !a.device).length;
+    return `${hasil.length} akun disimpan.` + (antre ? ` ${antre} akun menunggu slot (sambungkan HP tambahan).` : "");
+}
+
+function aksiAkun(nama, body, owner) {
+    const cfg = load();
+    if (nama === "run") {
+        const jalan = !!body.jalan;
+        if (body.device) {
+            const d = cfg.devices?.[body.device];
+            if (!d || d.owner !== owner) throw new Error("HP tidak ditemukan.");
+            d.jalan = jalan;
+        } else {
+            setelanUser(cfg, owner).run = jalan;
+            for (const [, d] of hpMilik(cfg, owner)) d.jalan = jalan;
+        }
+        save(cfg);
+        return jalan ? "Perintah mulai dikirim." : "Perintah stop dikirim.";
+    }
+    if (nama === "device-remove") {
+        const d = cfg.devices?.[body.id];
+        if (!d || d.owner !== owner) throw new Error("HP tidak ditemukan.");
+        // HP yang masih online tidak boleh dihapus, supaya satu akun tidak jalan di dua HP
+        if (online(body.id)) throw new Error("Matikan dulu hub_user.js di HP itu (tunggu sampai offline).");
+        delete cfg.devices[body.id];
+        agents.delete(body.id);
+        bagiAkun(cfg, owner);
+        save(cfg);
+        return "HP dihapus, akunnya dipindah ke slot kosong.";
+    }
+    const list = cfg.akun?.[owner] || [];
+    const acc = list.find(a => String(a.userId) === String(body.id));
+    if (!acc) throw new Error("Akun tidak ditemukan.");
+    if (nama === "rejoin") {
+        if (!online(acc.device)) throw new Error("HP akun ini sedang offline.");
+        agents.get(acc.device).rejoin.push(acc.userId);
+        return "Rejoin " + acc.username + " dikirim.";
+    }
+    cfg.akun[owner] = list.filter(a => a !== acc);
+    delete cfg.inv?.[owner]?.[acc.userId];
+    bagiAkun(cfg, owner);
+    save(cfg);
+    return acc.username + " dihapus.";
+}
+
+function dataPanel(owner) {
+    const cfg = load();
+    const devices = hpMilik(cfg, owner).map(([id, d]) => {
+        const s = agents.get(id)?.state || {};
+        return { id, name: d.name, online: online(id), jalan: d.jalan !== false, running: !!s.running, cpu: s.cpu, ram: s.ram, logs: s.logs || [] };
+    });
+    const accounts = (cfg.akun?.[owner] || []).map(a => {
+        const hp = devices.find(d => d.id === a.device);
+        const s = hp?.online ? agents.get(a.device).state?.accounts?.find(x => x.id === a.userId) : null;
+        const inv = cfg.inv?.[owner]?.[a.userId];
+        return {
+            id: a.userId, name: a.username, device: a.device || null, slot: a.slot ?? null,
+            status: !hp ? "Menunggu slot" : !hp.online ? "HP offline" : s?.status || "Menunggu",
+            ramMb: s?.ramMb ?? null, rejoins: s?.rejoins || 0,
+            inv: inv ? { ...inv, at: invDilihat.get(String(a.userId)) || inv.at } : null
+        };
+    });
+    const st = settingsHub(owner);
+    return {
+        owner, devices, accounts,
+        settings: { server: st.server?.type || "belum diisi", features: st.features, shift: st.shift, script: st.script, fps: st.fps, res: st.res, webhook: !!cfg.userSettings?.[owner]?.webhook }
+    };
 }
 
 // ---------- CEK & PASANG DEPENDENSI ----------
@@ -547,49 +763,59 @@ function mulai() {
 }
 // ---------- HALAMAN ----------
 const PAGE = `<!doctype html><html lang="id"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Roblox Hub</title>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Outfit:wght@400;500;700&display=swap">
 <style>
-:root{color-scheme:light dark;--bg:#eef1f8;--card:#fff;--text:#172038;--dim:#66708c;--line:#d8deec;--accent:#4a5cf0;--ok:#0f9f6e;--warn:#b87400;--bad:#d63b55}
-@media(prefers-color-scheme:dark){:root{--bg:#10162a;--card:#19213a;--text:#e8ecf8;--dim:#98a3c3;--line:#2c3658;--accent:#7c8bff;--ok:#3ddc9a;--warn:#ffc04d;--bad:#ff7187}}
+:root{color-scheme:light dark;--bg:#f3f5fb;--card:#fff;--text:#141b30;--dim:#69728d;--line:#e3e7f2;--accent:#5b5bf6;--accent2:#8b5cf6;--soft:#eeeefe;--ok:#0f9f6e;--warn:#b87400;--bad:#d63b55;--shadow:0 1px 2px #1420500d,0 8px 24px #1420500a}
+@media(prefers-color-scheme:dark){:root{--bg:#0b0f1c;--card:#131a2e;--text:#e9ecf8;--dim:#929dbf;--line:#232c47;--accent:#7d7dff;--accent2:#a97bff;--soft:#1d2242;--ok:#3ddc9a;--warn:#ffc04d;--bad:#ff7187;--shadow:none}}
 *{box-sizing:border-box}
-body{font:15px/1.5 Outfit,system-ui,sans-serif;background:var(--bg);color:var(--text);max-width:860px;margin:auto;padding:20px 16px 80px}
-h1{font-size:26px;margin:0}h2{font-size:17px;margin:0}
-input,textarea,button,select{font:inherit;color:inherit;border-radius:10px;border:1px solid var(--line);padding:10px 14px}
-input,textarea,select{width:100%;background:var(--bg);margin:6px 0}
-button{background:var(--card);cursor:pointer;font-weight:500}button:hover{border-color:var(--accent)}
-button:disabled{opacity:.5;cursor:default}
+body{font:14px/1.55 Inter,system-ui,sans-serif;background:var(--bg);color:var(--text);margin:0}
+h1{font-size:18px;margin:0;letter-spacing:-.02em}h2{font-size:16px;margin:0 0 6px;letter-spacing:-.01em}
+input,textarea,button,select{font:inherit;color:inherit;border-radius:10px;border:1px solid var(--line);padding:9px 13px}
+input,textarea,select{width:100%;background:var(--bg);margin:5px 0}
+button{background:var(--card);cursor:pointer;font-weight:600;transition:.15s}button:hover{border-color:var(--accent)}button:disabled{opacity:.45;cursor:default}
 :focus-visible{outline:2px solid var(--accent);outline-offset:2px}
-.primary{background:var(--accent);border-color:var(--accent);color:var(--bg)}
-.danger{color:var(--bad)}
-.hidden{display:none!important}
-.tabhide{display:none!important}
-.bar{display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap;margin-bottom:14px}
-.who{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
-.who button{padding:6px 12px;font-size:14px}
-.tabs{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px}
-.tabs button.on{background:var(--accent);border-color:var(--accent);color:var(--bg)}
-#devs{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px}
-.phone{text-align:left;border-radius:18px;padding:12px;border-width:2px}
-.phone.on{border-color:var(--accent)}
-.phone b,.phone small{display:block}small,.dim{color:var(--dim)}
-.screen{display:grid;grid-template-columns:repeat(var(--cols),1fr);gap:3px;height:74px;margin:10px 0 0;padding:5px;background:var(--bg);border-radius:10px}
-.screen i{border-radius:3px;background:var(--line)}
+.primary,.chips button.on{background:linear-gradient(135deg,var(--accent),var(--accent2));border-color:transparent;color:#fff}
+.danger{color:var(--bad)}.hidden{display:none!important}
+small,.dim{color:var(--dim)}
+#app{display:flex;min-height:100vh}
+#side{width:208px;flex:none;border-right:1px solid var(--line);background:var(--card);padding:18px 12px;display:flex;flex-direction:column;gap:6px;position:sticky;top:0;height:100vh}
+#side h1{padding:0 8px 14px}
+#side button{width:100%;text-align:left;border-color:transparent;background:none;color:var(--dim)}
+#side button:hover{background:var(--soft)}#side button.on{background:var(--soft);color:var(--accent)}
+#side .bawah{margin-top:auto;display:flex;flex-direction:column;gap:4px}
+main{flex:1;min-width:0;padding:22px 22px 90px;max-width:1040px}
+@media(max-width:600px){#side{width:88px;padding:12px 6px}#side h1{font-size:14px;padding:0 0 10px;text-align:center}#side button{padding:9px 4px;font-size:12px;text-align:center}main{padding:12px 10px 90px}}
+section,details{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:16px;margin-bottom:14px;box-shadow:var(--shadow)}
+summary{cursor:pointer;font-weight:600}
+.bar{display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap}
+.acc{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:10px 0;border-top:1px solid var(--line)}
+.acc>div{flex:1;min-width:130px}
+#devs{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:12px;margin-top:12px}
+.hp{border:1px solid var(--line);border-radius:14px;padding:12px}
+.screen{display:grid;grid-template-columns:repeat(3,1fr);gap:4px;margin:10px 0}
+.screen i{font-style:normal;font-size:11px;line-height:1.3;height:36px;overflow:hidden;border-radius:8px;background:var(--bg);border:2px solid var(--line);padding:2px 4px}
 .ok{--c:var(--ok)}.warn{--c:var(--warn)}.bad{--c:var(--bad)}
-.screen i.ok,.screen i.warn,.screen i.bad{background:var(--c)}
-section,details{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:16px;margin-top:14px}
-summary{cursor:pointer;font-weight:500}
-.acc{display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:10px 0;border-top:1px solid var(--line)}
-.acc div{flex:1;min-width:140px}
-.badge{color:var(--c,var(--dim));border:1px solid;border-radius:99px;padding:2px 10px;font-size:13px}
+.screen i.ok,.screen i.warn,.screen i.bad{border-color:var(--c)}
+.badge{color:var(--c,var(--dim));border:1px solid;border-radius:99px;padding:1px 10px;font-size:12px}
+.tg{display:flex;gap:10px;align-items:center;justify-content:space-between;padding:9px 0;border-top:1px solid var(--line);cursor:pointer}
+input[type=checkbox]{appearance:none;-webkit-appearance:none;width:42px;height:24px;flex:none;margin:0;padding:0;border-radius:99px;background:var(--line);border:0;position:relative;cursor:pointer;transition:.2s}
+input[type=checkbox]::after{content:"";position:absolute;top:3px;left:3px;width:18px;height:18px;border-radius:50%;background:#fff;box-shadow:0 1px 3px #0004;transition:.2s}
+input[type=checkbox]:checked{background:var(--accent)}input[type=checkbox]:checked::after{left:21px}
+.chips{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}.chips button{border-radius:99px;padding:6px 14px}
+#scripts{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:14px;align-items:start}
+.sc{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:16px;box-shadow:var(--shadow)}
+.sc.on{border-color:var(--accent)}
+.sc .bar{flex-wrap:nowrap;align-items:flex-start}.sc b{font-size:15px}
+.sc details{border:0;box-shadow:none;padding:0;margin:12px 0 0;background:none}.sc summary{color:var(--accent);font-size:13px}
+.sc label{display:block;margin-top:8px;font-size:13px}.sc label.tg{display:flex}
+.stats{display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:12px;margin-bottom:14px}
+.stats section{margin:0}.stats b{display:block;font-size:24px;letter-spacing:-.02em}
+.scroll{overflow-x:auto}table{border-collapse:collapse;width:100%}
+th,td{padding:9px 10px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums}
+th{color:var(--dim);font-weight:600;font-size:12px}
+th:first-child,td:first-child{text-align:left;position:sticky;left:0;background:var(--card)}
 pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:240px;overflow:auto;font-size:12px;color:var(--dim)}
-.tg{display:flex;gap:10px;align-items:center;justify-content:space-between;padding:10px 0;border-top:1px solid var(--line);cursor:pointer}
-.tg-control{display:flex;align-items:center;gap:10px;min-width:78px;justify-content:flex-end}.tg-status{font-weight:700;letter-spacing:.04em;min-width:28px;text-align:right}.tg input{-webkit-appearance:none;appearance:none;width:46px;height:26px;margin:0;padding:0;flex:none;border-radius:99px;border:1px solid var(--line);background:var(--bg);position:relative;cursor:pointer;transition:.2s}
-.tg input::after{content:"";position:absolute;top:2px;left:2px;width:20px;height:20px;border-radius:50%;background:var(--dim);transition:.2s}
-.tg input:checked{background:var(--accent);border-color:var(--accent)}
-.tg input:checked::after{left:22px;background:var(--bg)}
-.center{max-width:380px;margin:12vh auto 0}
-.center form>*{width:100%}
-#msg{position:fixed;left:16px;right:16px;bottom:16px;max-width:600px;margin:auto;padding:12px 16px;border-radius:12px;background:var(--text);color:var(--bg)}
+.center{max-width:380px;margin:12vh auto 0}.center form>*{width:100%}
+#msg{position:fixed;left:16px;right:16px;bottom:16px;max-width:600px;margin:auto;padding:12px 16px;border-radius:12px;background:var(--text);color:var(--bg);box-shadow:0 8px 30px #0004}
 #msg:empty{display:none}
 </style>
 
@@ -602,63 +828,74 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:240px;overflow:auto;f
 </form></section></div>
 
 <div id="app" class="hidden">
-<div class="bar"><div><h1>Roblox Hub</h1>
-<div class="who"><span class="dim" id="who"></span><button onclick="gantiPw()">Ganti password</button><button onclick="keluar()">Keluar</button></div></div>
-<div><button class="primary" onclick="all('start')">Mulai semua</button> <button onclick="all('stop')">Stop semua</button></div></div>
-<div class="tabs adm" id="tabs">
-<button data-t="perangkat" onclick="tab('perangkat')">Perangkat</button>
-<button data-t="server" onclick="tab('server')">Server dan fitur</button>
-<button data-t="user" onclick="tab('user')">User</button>
-<button data-t="log" onclick="tab('log')">Log</button></div>
+<nav id="side">
+<h1>Roblox Hub</h1>
+<button data-t="setting" onclick="tab('setting')">Setting</button>
+<button data-t="script" onclick="tab('script')">Script</button>
+<button data-t="inventory" onclick="tab('inventory')">Inventory</button>
+<div class="bawah"><small id="who"></small><button onclick="gantiPw()">Password</button><button onclick="keluar()">Keluar</button></div>
+</nav>
+<main>
+<div id="pilih" class="hidden"><label>Lihat akun, HP, dan inventory milik<select id="owner" onchange="gantiOwner()"></select></label></div>
 
-<div data-tab="perangkat">
-<div id="devs"></div>
-<section><div class="bar"><div><h2 id="title"></h2><span class="dim" id="info"></span></div>
-<div><button class="primary" onclick="send('start')">Mulai</button> <button onclick="send('stop')">Stop</button> <button class="danger" id="del" hidden onclick="hapusHp()">Hapus HP</button></div></div>
+<div data-tab="setting">
+<section><div class="bar"><h2>HP engine</h2><div><button class="primary" onclick="send('run',{jalan:true})">Mulai semua</button> <button onclick="send('run',{jalan:false})">Stop semua</button></div></div>
+<div id="devs"></div></section>
+<section><h2 id="judulAkun">Akun Roblox</h2>
+<p class="dim">Akun dibagi otomatis: tiap HP maksimal 6, sisanya ke HP berikutnya.</p>
+<textarea id="cookies" rows="4" placeholder="username1:password1:cookie1&#10;username2:password2:cookie2" style="-webkit-text-security:disc"></textarea>
+<button class="primary" onclick="tambahAkun()">Tambah akun</button>
 <div id="list"></div></section>
-<details><summary>Tambah akun Roblox ke HP ini</summary><textarea id="cookies" rows="5" placeholder="username1:password1:cookie1&#10;username2:password2:cookie2" style="-webkit-text-security:disc"></textarea>
-<button class="primary" onclick="send('accounts',{text:$('cookies').value})">Tambah akun</button></details>
-</div>
-
-<div data-tab="server">
-<details open><summary>Fitur (hanya untuk HP milikmu)</summary><div id="fitur"></div></details>
-<details open><summary>Grafik (hanya untuk HP milikmu)</summary>
-<p class="dim">Makin kecil makin ringan. Berlaku setelah Stop lalu Mulai.</p>
+<p class="dim">Pengaturan di bawah ini hanya untuk akun milikmu sendiri.</p>
+<details><summary>Server</summary><p class="dim" id="srv"></p>
+<input id="value" placeholder="Place ID, link game, atau link private server"><button onclick="send('server',{value:$('value').value})">Simpan server</button></details>
+<details><summary>Fitur</summary><div id="fitur"></div></details>
+<details><summary>Grafik</summary><p class="dim">Berlaku setelah Stop lalu Mulai.</p>
 <label>FPS cap (5-240)<input id="fps" type="number" min="5" max="240" placeholder="bawaan 30" oninput="grafikDirty=true"></label>
 <label>Resolusi, sisi pendek layar (200-1080)<input id="res" type="number" min="200" max="1080" placeholder="bawaan 360" oninput="grafikDirty=true"></label>
 <button class="primary" onclick="simpanGrafik()">Simpan grafik</button></details>
-<details open><summary>Shift akun (hanya untuk HP milikmu)</summary>
-<p class="dim">Nyalakan toggle Shift akun di bagian Fitur. Akun yang jam shift-nya sudah lewat di-force close, lalu dibuka lagi saat shift-nya mulai. Maksimal 8 shift. Antar shift tidak boleh bertabrakan dan harus ada jeda minimal 1 menit (contoh: Shift 1 selesai 16:00, Shift 2 paling cepat mulai 16:01). Akun yang tidak dipilih di shift mana pun jalan terus. Jam mengikuti jam di HP.</p>
+<details><summary>Shift akun</summary>
+<p class="dim">Nyalakan toggle Shift akun di Fitur. Maksimal 8 shift, jeda antar shift minimal 1 menit. Akun yang tidak dipilih jalan terus. Jam mengikuti jam HP.</p>
 <p class="dim" id="shiftinfo"></p>
-<div id="shiftbox" oninput="shiftDirty=true" onchange="shiftDirty=true"><div id="shiftlist"></div></div>
+<div oninput="shiftDirty=true" onchange="shiftDirty=true"><div id="shiftlist"></div></div>
 <button id="shiftadd" onclick="tambahShift()">Tambah shift</button> <button class="primary" onclick="simpanShift()">Simpan shift</button></details>
-<details open><summary>Server (hanya untuk HP milikmu)</summary>
-<p class="dim" id="srv"></p>
-<input id="value" placeholder="Place ID, link game, atau link private server"><button onclick="send('server',{value:$('value').value},'')">Simpan server</button></details>
-<details open><summary>Notif Discord (hanya untuk HP milikmu)</summary>
-<p class="dim" id="hooksts"></p>
-<input id="hook" type="password" placeholder="Link webhook (kosongkan untuk mematikan)"><button onclick="send('webhook',{value:$('hook').value},'')">Simpan notif</button></details>
-</div>
-
-<div data-tab="user">
-<section><h2>Daftarkan user baru</h2>
-<p class="dim">User tidak bisa mendaftar sendiri. Hanya admin yang membuat akun login, lalu kasih username dan passwordnya ke orangnya.</p>
+<details><summary>Notif Discord</summary><p class="dim" id="hooksts"></p>
+<input id="hook" type="password" placeholder="Link webhook (kosongkan untuk mematikan)"><button onclick="send('webhook',{value:$('hook').value})">Simpan notif</button></details>
+<details class="adm"><summary>User</summary>
 <input id="nu" placeholder="Username (3-20 karakter)" autocomplete="off">
 <input id="np" type="password" placeholder="Password (min 6 karakter)" autocomplete="new-password">
 <select id="nr"><option value="user">User</option><option value="admin">Admin</option></select>
-<input id="nm" type="number" min="0" max="1000" placeholder="Batas jumlah HP (kosong = tanpa batas)" autocomplete="off">
-<button class="primary" onclick="tambahUser()">Daftarkan user</button></section>
-<section><h2>Daftar user</h2><div id="users"></div></section>
+<input id="nm" type="number" min="0" max="1000" placeholder="Batas jumlah HP (kosong = tanpa batas)">
+<button class="primary" onclick="tambahUser()">Daftarkan user</button><div id="users"></div></details>
+<details><summary>Log HP</summary><div id="logs"></div></details>
 </div>
 
-<div data-tab="log"><section><h2>Log HP terpilih</h2><pre id="log"></pre></section></div>
+<div data-tab="script">
+<h2>Script di dalam game</h2>
+<p class="dim">Berlaku untuk semua akun milikmu. Perubahan sampai ke game dalam belasan detik, tanpa rejoin.</p>
+<input id="cari" placeholder="Cari script" oninput="saringScript()">
+<div class="chips" id="chips"></div>
+<div id="scripts"></div>
 </div>
-<div id="msg" role="status" onclick="this.textContent=''" ></div>
+
+<div data-tab="inventory">
+<div class="stats" id="stats"></div>
+<section><h2>Per akun</h2><div class="scroll"><table id="inv"></table></div>
+<p class="dim">Data muncul setelah script Lua berjalan di dalam game.</p></section>
+</div>
+</main></div>
+<div id="msg" role="status" onclick="this.textContent=''"></div>
 <script>
 const $ = id => document.getElementById(id);
-let me = null, devices = [], selected = "";
-const path = (id, name) => "/api/" + (id ? "d/" + id + "/" : "") + name;
-const PERLU_HP = ["start", "stop", "accounts", "remove", "rejoin"];
+let me = null, data = null, ownerPilih = "", tabAktif = "setting";
+const el = (tag, cls, text) => {
+  const e = document.createElement(tag);
+  e.className = cls || "";
+  if (text !== undefined) e.textContent = text;
+  return e;
+};
+const tombol = (text, cls, fn) => { const b = el("button", cls, text); b.onclick = fn; return b; };
+const angka = n => n == null ? "-" : n.toLocaleString("id-ID");
 async function call(url, body) {
   const opt = body ? {method:"POST", headers:{"x-hub":"1"}, body:JSON.stringify(body)} : {};
   const r = await fetch(url, opt);
@@ -667,292 +904,284 @@ async function call(url, body) {
   if (!r.ok) throw new Error(d.message);
   return d;
 }
-function tampilLogin() {
-  me = null;
-  $("app").classList.add("hidden");
-  $("login").classList.remove("hidden");
+function tampilLogin() { me = null; $("app").classList.add("hidden"); $("login").classList.remove("hidden"); }
+function tab(t) {
+  tabAktif = t;
+  for (const e of document.querySelectorAll("[data-tab]")) e.classList.toggle("hidden", e.dataset.tab !== t);
+  for (const b of document.querySelectorAll("#side [data-t]")) b.classList.toggle("on", b.dataset.t === t);
+  // setelan script selalu milik sendiri, jadi pilihan user disembunyikan di tab itu
+  $("pilih").classList.toggle("hidden", me?.role !== "admin" || t === "script");
 }
-let tabAktif = "perangkat";
-function tab(t) { tabAktif = t; terapkanTab(); }
-function terapkanTab() {
-  const admin = me && me.role === "admin";
-  // user biasa selalu melihat HP, fitur, dan log, tanpa tab
-  for (const e of document.querySelectorAll("[data-tab]")) {
-    const t = e.dataset.tab;
-    e.classList.toggle("tabhide", admin ? t !== tabAktif : (t !== "perangkat" && t !== "server" && t !== "log"));
-  }
-  for (const b of document.querySelectorAll("#tabs button")) b.classList.toggle("on", b.dataset.t === tabAktif);
-}
-function labelWho() {
-  const kuota = me.role !== "admin" && me.maxHp != null ? " | HP " + devices.length + "/" + me.maxHp : "";
-  $("who").textContent = me.username + " (" + (me.role === "admin" ? "admin" : "user") + ")" + kuota;
-}
-function tampilApp() {
+async function tampilApp() {
   $("login").classList.add("hidden");
   $("app").classList.remove("hidden");
-  labelWho();
-  for (const e of document.querySelectorAll(".adm")) e.classList.toggle("hidden", me.role !== "admin");
-  selected = "";
-  tabAktif = "perangkat";
-  terapkanTab();
+  const admin = me.role === "admin";
+  for (const e of document.querySelectorAll(".adm")) e.classList.toggle("hidden", !admin);
+  $("pilih").classList.toggle("hidden", !admin);
+  ownerPilih = me.username;
+  shiftDirty = false; grafikDirty = false; shiftSig = "";
+  for (const k of Object.values(kartuScript)) k.dirty = false;
+  tab("setting");
+  if (admin) await muatUser();
   refresh();
 }
 async function masuk(ev) {
   ev.preventDefault();
   $("lb").disabled = true;
   try {
-    const d = await call("/api/login", {username: $("lu").value.trim(), password: $("lp").value});
+    me = (await call("/api/login", {username: $("lu").value.trim(), password: $("lp").value})).user;
     $("lp").value = "";
-    me = d.user;
     tampilApp();
   } catch (e) { $("msg").textContent = e.message; }
   $("lb").disabled = false;
   return false;
 }
-async function keluar() {
-  try { await call("/api/logout", {}); } catch {}
-  tampilLogin();
-}
-async function gantiPw() {
+async function keluar() { try { await call("/api/logout", {}); } catch {} tampilLogin(); }
+function gantiPw() {
   const lama = prompt("Password lama:");
   if (lama === null) return;
   const baru = prompt("Password baru (min 6 karakter):");
-  if (baru === null) return;
-  send("password", {old: lama, password: baru}, "");
+  if (baru !== null) send("password", {old: lama, password: baru});
 }
-async function send(name, body, id = selected) {
-  if (PERLU_HP.includes(name) && !id) { $("msg").textContent = "Pilih HP dulu."; return; }
+const UNTUK_OWNER = ["akun-tambah", "akun-hapus", "rejoin", "run", "device-remove"];
+async function send(name, body) {
   $("msg").textContent = "Memproses...";
+  let ok = false;
   try {
-    $("msg").textContent = (await call(path(id, name), body || {})).message;
-    if (name === "accounts") $("cookies").value = "";
+    const kirim = UNTUK_OWNER.includes(name) ? {...body, owner: ownerPilih} : body;
+    $("msg").textContent = (await call("/api/" + name, kirim)).message;
+    ok = true;
   } catch (e) { if (!e.auth) $("msg").textContent = e.message; }
   refresh();
+  return ok;
 }
-async function all(name) {
-  const target = devices.filter(v => v.online);
-  if (!target.length) { $("msg").textContent = "Belum ada HP yang online."; return; }
-  $("msg").textContent = "Memproses...";
-  const hasil = await Promise.all(target.map(async v => {
-    try { return v.name + ": " + (await call(path(v.id, name), {})).message; }
-    catch (e) { return v.name + ": " + e.message; }
-  }));
-  $("msg").textContent = hasil.join(" | ");
-  refresh();
-}
-const el = (tag, cls, text) => {
-  const e = document.createElement(tag);
-  e.className = cls;
-  if (text !== undefined) e.textContent = text;
-  return e;
-};
-const FITUR_UI = {
-  notif: ["Notifikasi", "Kirim pesan ke Discord saat ada masalah"],
-  rejoin: ["Rejoin otomatis", "Buka ulang Roblox jika 50 detik di luar game"],
-  press: ["Auto press captcha", "Tahan tombol Press and hold otomatis"],
-  antiAfk: ["Anti AFK", "Double click setiap client tiap 5 menit"],
-  trim: ["Trim RAM", "Paksa kompaksi memori tiap 5 menit (pakai sedikit CPU)"],
-  shift: ["Shift akun", "Akun di luar jam shift-nya di-force close (atur jam di bagian Shift)"]
-};
-const warna = st => st === "In game" ? "ok" : st === "Perlu dicek" ? "bad" : st === "Berhenti" || st === "Menunggu" || st === "Di luar shift" ? "" : "warn";
-function hapusHp() {
-  const v = devices.find(v => v.id === selected);
-  if (v && confirm("Hapus " + v.name + " dari daftar?")) send("device-remove", {id: v.id}, "");
-}
-function pick(id) {
-  selected = id;
-  for (const f of ["cookies"]) $(f).value = "";
-  $("list").replaceChildren();
-  $("log").textContent = $("info").textContent = "";
-  refresh();
-}
-async function tambahUser() {
-  await send("user-add", {username: $("nu").value.trim(), password: $("np").value, role: $("nr").value, maxHp: $("nm").value}, "");
-  if ($("msg").textContent.indexOf("dibuat") > -1) { $("nu").value = ""; $("np").value = ""; $("nm").value = ""; }
-}
-function renderUsers(list) {
+async function tambahAkun() { if (await send("akun-tambah", {text: $("cookies").value})) $("cookies").value = ""; }
+function gantiOwner() { ownerPilih = $("owner").value; refresh(); }
+async function muatUser() {
+  const list = (await call("/api/users", {})).users;
+  $("owner").replaceChildren(...list.map(u => { const o = el("option", "", u.username); o.value = u.username; return o; }));
+  $("owner").value = ownerPilih;
   $("users").replaceChildren(...list.map(u => {
-    const row = el("div", "acc"), info = el("div", "");
-    info.append(el("b", "", u.username), el("br", ""), el("small", "", u.hp + " HP terdaftar | batas: " + (u.maxHp == null ? "tanpa batas" : u.maxHp + " HP")));
-    const lim = el("button", "", "Batas HP");
-    lim.onclick = () => { const v = prompt("Batas jumlah HP untuk " + u.username + " (angka, kosongkan = tanpa batas):", u.maxHp == null ? "" : u.maxHp); if (v !== null) send("user-limit", {username: u.username, maxHp: v}, ""); };
-    const pw = el("button", "", "Reset password");
-    pw.onclick = () => { const p = prompt("Password baru untuk " + u.username + " (min 6 karakter):"); if (p !== null) send("user-password", {username: u.username, password: p}, ""); };
-    const del = el("button", "danger", "Hapus");
+    const row = el("div", "acc"), info = el("div");
+    info.append(el("b", "", u.username + " (" + u.role + ")"), el("br"), el("small", "", u.hp + " HP | batas: " + (u.maxHp == null ? "tanpa batas" : u.maxHp)));
+    const del = tombol("Hapus", "danger", async () => { if (confirm("Hapus user " + u.username + " beserta akun dan HP-nya?") && await send("user-remove", {username: u.username})) muatUser(); });
     del.disabled = u.username === me.username;
-    del.onclick = () => { if (confirm("Hapus user " + u.username + "? HP-nya akan terputus.")) send("user-remove", {username: u.username}, ""); };
-    row.append(info, el("span", "badge " + (u.role === "admin" ? "warn" : ""), u.role), lim, pw, del);
+    row.append(info,
+      tombol("Batas HP", "", async () => { const v = prompt("Batas HP (kosong = tanpa batas):", u.maxHp ?? ""); if (v !== null && await send("user-limit", {username: u.username, maxHp: v})) muatUser(); }),
+      tombol("Reset password", "", () => { const p = prompt("Password baru (min 6 karakter):"); if (p !== null) send("user-password", {username: u.username, password: p}); }),
+      del);
     return row;
   }));
 }
-const namaAkun = new Map(); // id akun -> nama, dikumpulkan dari HP milik sendiri
-const MAKS_SHIFT = 8;
-let shiftDirty = false, shiftData = [], shiftDraft = [], shiftRows = [], shiftSig = "";
-function ambilSemua() {
-  return shiftRows.map(r => ({
-    start: r.a.value,
-    end: r.b.value,
-    accounts: [...r.box.querySelectorAll("input")].filter(i => i.checked).map(i => i.value)
-  }));
+async function tambahUser() {
+  if (await send("user-add", {username: $("nu").value.trim(), password: $("np").value, role: $("nr").value, maxHp: $("nm").value})) {
+    $("nu").value = $("np").value = $("nm").value = "";
+    muatUser();
+  }
 }
+const FITUR_UI = {
+  notif: "Notifikasi Discord", rejoin: "Rejoin otomatis", press: "Auto press captcha",
+  antiAfk: "Anti AFK", trim: "Trim RAM", shift: "Shift akun"
+};
+const warna = st => st === "In game" ? "ok" : ["Perlu dicek", "Cookie mati", "Gagal inject"].includes(st) ? "bad" : ["Berhenti", "Menunggu", "Menunggu slot", "Di luar shift", "HP offline"].includes(st) ? "" : "warn";
+
+const MAKS_SHIFT = 8;
+let shiftDirty = false, shiftDraft = [], shiftRows = [], shiftSig = "", grafikDirty = false;
+const ambilSemua = () => shiftRows.map(r => ({
+  start: r.a.value, end: r.b.value,
+  accounts: [...r.box.querySelectorAll("input")].filter(i => i.checked).map(i => i.value)
+}));
+let akunSendiri = [], shiftData = [];
 function renderShift(force) {
-  if (shiftDirty && !force) return; // jangan timpa isian yang sedang diedit
-  const sh = shiftDirty ? shiftDraft : (shiftData || []);
-  const ids = [...new Set([...namaAkun.keys(), ...sh.flatMap(c => (c.accounts || []).map(String))])];
-  const sig = JSON.stringify([sh, ids.map(id => [id, namaAkun.get(id) || ""])]);
-  if (!force && sig === shiftSig) return; // tidak ada yang berubah, jangan gambar ulang
+  if (shiftDirty && !force) return;
+  const sh = shiftDirty ? shiftDraft : shiftData;
+  const sig = JSON.stringify([sh, akunSendiri.map(a => [a.id, a.name])]);
+  if (!force && sig === shiftSig) return;
   shiftSig = sig;
   shiftRows = sh.map((c, n) => {
     const dipilih = (c.accounts || []).map(String);
-    const root = el("section", ""), judul = el("div", "bar"), h = el("h2", "", "Shift " + (n + 1));
-    const hapus = el("button", "danger", "Hapus shift");
-    hapus.onclick = () => hapusShift(n);
-    judul.append(h, hapus);
-    const jam = el("div", ""), a = document.createElement("input"), b = document.createElement("input");
-    jam.style.cssText = "display:flex;gap:8px;align-items:center";
-    a.type = b.type = "time";
-    a.value = c.start || "";
-    b.value = c.end || "";
+    const root = el("section"), judul = el("div", "bar"), jam = el("div", "bar");
+    judul.append(el("h2", "", "Shift " + (n + 1)), tombol("Hapus shift", "danger", () => ubahShift(d => d.splice(n, 1))));
+    const a = el("input"), b = el("input");
+    a.type = b.type = "time"; a.value = c.start || ""; b.value = c.end || "";
     jam.append(a, el("span", "dim", "sampai"), b);
-    const box = el("div", "");
-    box.append(...(ids.length ? ids.map(id => {
-      const row = el("label", "tg"), teks = el("div", ""), kontrol = el("div", "tg-control");
-      teks.append(el("b", "", namaAkun.get(id) || "Akun " + id), el("br", ""), el("small", "", namaAkun.has(id) ? "" : "HP offline / akun sudah dihapus"));
-      const cb = document.createElement("input");
-      cb.type = "checkbox";
-      cb.value = id;
-      cb.checked = dipilih.includes(id);
-      kontrol.append(cb);
-      row.append(teks, kontrol);
+    const box = el("div");
+    box.append(...akunSendiri.map(x => {
+      const row = el("label", "tg"), cb = el("input");
+      cb.type = "checkbox"; cb.value = String(x.id); cb.checked = dipilih.includes(String(x.id));
+      row.append(el("span", "", x.name), cb);
       return row;
-    }) : [el("p", "dim", "Belum ada akun. Tambah akun di bagian Perangkat dulu.")]));
+    }));
     root.append(judul, jam, box);
     return { root, a, b, box };
   });
-  $("shiftlist").replaceChildren(...(shiftRows.length ? shiftRows.map(r => r.root) : [el("p", "dim", "Belum ada shift. Klik Tambah shift.")]));
+  $("shiftlist").replaceChildren(...shiftRows.map(r => r.root));
   $("shiftadd").disabled = shiftRows.length >= MAKS_SHIFT;
   $("shiftinfo").textContent = shiftRows.length + " dari maksimal " + MAKS_SHIFT + " shift";
 }
-function tambahShift() {
-  const d = ambilSemua();
-  if (d.length >= MAKS_SHIFT) { $("msg").textContent = "Maksimal " + MAKS_SHIFT + " shift."; return; }
-  d.push({start: "", end: "", accounts: []});
-  shiftDraft = d; shiftDirty = true; renderShift(true);
-}
-function hapusShift(n) {
-  const d = ambilSemua();
-  d.splice(n, 1);
-  shiftDraft = d; shiftDirty = true; renderShift(true);
-}
+function ubahShift(fn) { const d = ambilSemua(); fn(d); shiftDraft = d; shiftDirty = true; renderShift(true); }
+function tambahShift() { ubahShift(d => { if (d.length < MAKS_SHIFT) d.push({start: "", end: "", accounts: []}); }); }
 async function simpanShift() {
-  const body = {shifts: ambilSemua()};
-  await send("shift", body, "");
-  if ($("msg").textContent.indexOf("dikirim") > -1) { shiftDirty = false; shiftData = body.shifts; renderShift(true); }
+  const shifts = ambilSemua();
+  if (await send("shift", {shifts})) { shiftDirty = false; shiftData = shifts; renderShift(true); }
 }
-let grafikDirty = false;
 async function simpanGrafik() {
-  await send("grafik", {fps: $("fps").value, res: $("res").value}, "");
-  if ($("msg").textContent.indexOf("dikirim") > -1) { grafikDirty = false; refresh(); }
+  if (await send("grafik", {fps: $("fps").value, res: $("res").value})) { grafikDirty = false; refresh(); }
 }
 function renderSettings(s) {
-  if (!grafikDirty) { $("fps").value = s.fps || ""; $("res").value = s.res || ""; } // jangan timpa yang sedang diketik
-  shiftData = s.shift; renderShift();
+  if (!grafikDirty) { $("fps").value = s.fps || ""; $("res").value = s.res || ""; }
+  shiftData = s.shift || []; renderShift();
   $("srv").textContent = "Server saat ini: " + s.server;
-  $("hooksts").textContent = "Webhook Discord: " + (s.webhook ? "sudah diatur" : "belum diatur");
-  $("fitur").replaceChildren(...Object.entries(FITUR_UI).map(([k, [judul, ket]]) => {
-    const row = el("label", "tg"), teks = el("div", "");
-    teks.append(el("b", "", judul), el("br", ""), el("small", "", ket));
-    const kontrol = el("div", "tg-control");
-    const status = el("small", "tg-status", "");
-    const cb = document.createElement("input");
-    cb.type = "checkbox";
-    cb.checked = !!s.features[k];
-    const updateStatus = () => {
-      status.textContent = cb.checked ? "ON" : "OFF";
-      status.style.color = cb.checked ? "var(--ok)" : "var(--dim)";
-    };
-    updateStatus();
-    cb.onchange = () => {
-      updateStatus();
-      cb.disabled = true;
-      send("fitur", {name: k, value: cb.checked}, "").finally(() => { cb.disabled = false; });
-    };
-    kontrol.append(status, cb);
-    row.append(teks, kontrol);
+  $("hooksts").textContent = "Webhook: " + (s.webhook ? "sudah diatur" : "belum diatur");
+  $("fitur").replaceChildren(...Object.entries(FITUR_UI).map(([k, judul]) => {
+    const row = el("label", "tg"), cb = el("input");
+    cb.type = "checkbox"; cb.checked = !!s.features[k];
+    cb.onchange = () => { cb.disabled = true; send("fitur", {name: k, value: cb.checked}); };
+    row.append(el("span", "", judul), cb);
     return row;
   }));
 }
+function renderSetting(d) {
+  const hpNama = Object.fromEntries(d.devices.map(v => [v.id, v.name]));
+  $("devs").replaceChildren(...(d.devices.length ? d.devices.map(v => {
+    const box = el("div", "hp"), screen = el("div", "screen");
+    const isi = d.accounts.filter(a => a.device === v.id);
+    for (let i = 0; i < 6; i++) {
+      const a = isi.find(x => x.slot === i);
+      screen.append(el("i", a ? warna(a.status) : "", a ? a.name : "kosong"));
+    }
+    const info = !v.online ? "Offline" : (v.running ? "Berjalan" : v.jalan ? "Siap, menunggu" : "Berhenti")
+      + (v.cpu?.usagePercent != null ? " | CPU " + v.cpu.usagePercent + "%" : "")
+      + (v.ram?.availableMb != null ? " | RAM sisa " + angka(v.ram.availableMb) + " MB" : "");
+    const aksi = el("div", "bar");
+    aksi.append(v.jalan ? tombol("Stop", "", () => send("run", {jalan: false, device: v.id})) : tombol("Mulai", "primary", () => send("run", {jalan: true, device: v.id})));
+    if (!v.online) aksi.append(tombol("Hapus HP", "danger", () => { if (confirm("Hapus " + v.name + "? Pastikan Roblox di HP itu sudah mati, akunnya akan dipindah.")) send("device-remove", {id: v.id}); }));
+    box.append(el("b", "", v.name + " (" + isi.length + "/6)"), el("br"), el("small", "", info), screen, aksi);
+    return box;
+  }) : [el("p", "dim", "Belum ada HP. Jalankan hub_user.js di HP dan login dengan akun " + d.owner + ".")]));
+  $("judulAkun").textContent = "Akun Roblox (" + d.accounts.length + ")";
+  $("list").replaceChildren(...d.accounts.map(a => {
+    const row = el("div", "acc"), info = el("div");
+    info.append(el("b", "", a.name), el("br"), el("small", "",
+      (a.device ? hpNama[a.device] + ", slot " + (a.slot + 1) : "Belum dapat HP")
+      + (a.ramMb != null ? " | RAM " + angka(a.ramMb) + " MB" : "") + " | Rejoin " + a.rejoins));
+    const re = tombol("Rejoin", "", () => send("rejoin", {id: a.id}));
+    re.disabled = !a.device || a.status === "HP offline";
+    row.append(info, el("span", "badge " + warna(a.status), a.status), re,
+      tombol("Hapus", "danger", () => { if (confirm("Hapus " + a.name + "?")) send("akun-hapus", {id: a.id}); }));
+    return row;
+  }));
+  // simpan posisi buka/tutup log saat digambar ulang
+  const buka = new Set([...$("logs").querySelectorAll("details[open]")].map(e => e.dataset.id));
+  $("logs").replaceChildren(...d.devices.map(v => {
+    const box = el("details");
+    box.dataset.id = v.id; box.open = buka.has(v.id);
+    box.append(el("summary", "", v.name), el("pre", "", v.logs.join("\\n")));
+    return box;
+  }));
+}
+function renderInventory(d) {
+  const items = [...new Set(d.accounts.flatMap(a => Object.keys(a.inv?.items || {})))].sort();
+  const jumlah = fn => d.accounts.reduce((n, a) => n + (a.inv ? fn(a.inv) : 0), 0);
+  const hero = inv => Object.values(inv.items).reduce((x, y) => x + y, 0);
+  const label = k => k.replace(/^sc_/, "");
+  const kartu = (judul, nilai) => { const c = el("section"); c.append(el("small", "", judul), el("b", "", angka(nilai))); return c; };
+  $("stats").replaceChildren(
+    kartu("Total gems", jumlah(i => i.gems)), kartu("Total hero", jumlah(hero)),
+    ...items.map(k => kartu(label(k), jumlah(i => i.items[k] || 0))));
+  const baris = (tag, sel) => { const tr = el("tr"); tr.append(...sel.map(x => el(tag, "", x))); return tr; };
+  const lalu = at => { const s = Math.round((Date.now() - at) / 1000); return s < 90 ? s + " dtk lalu" : s < 5400 ? Math.round(s / 60) + " mnt lalu" : Math.round(s / 3600) + " jam lalu"; };
+  $("inv").replaceChildren(
+    baris("th", ["Akun", "Level", "Gems", ...items.map(label), "Total hero", "Update"]),
+    ...d.accounts.map(a => baris("td", a.inv
+      ? [a.name, angka(a.inv.level), angka(a.inv.gems), ...items.map(k => angka(a.inv.items[k] || 0)), angka(hero(a.inv)), lalu(a.inv.at)]
+      : [a.name, "-", "-", ...items.map(() => "-"), "-", "belum ada"])));
+}
+const SCRIPT_UI = ${JSON.stringify(SCRIPTS)};
+let grup = "Semua";
+const kartuScript = {};
+function buatScript() {
+  for (const sc of SCRIPT_UI) {
+    const card = el("div", "sc"), atas = el("div", "bar"), teks = el("div"), sw = el("input");
+    sw.type = "checkbox";
+    sw.setAttribute("aria-label", sc.judul);
+    teks.append(el("b", "", sc.judul), el("br"), el("small", "", sc.ket));
+    atas.append(teks, sw);
+    card.append(atas);
+    const k = kartuScript[sc.id] = { sc, card, sw, input: {}, dirty: false, sibuk: false };
+    sw.onchange = async () => {
+      k.sibuk = true;
+      await send("script", {id: sc.id, on: sw.checked});
+      k.sibuk = false;
+      refresh();
+    };
+    if (sc.fields.length) {
+      const box = el("details");
+      box.append(el("summary", "", "Atur"));
+      for (const f of sc.fields) {
+        const label = el("label", f.type === "bool" ? "tg" : ""), input = el(f.type === "area" ? "textarea" : "input");
+        if (f.type === "bool") input.type = "checkbox";
+        else if (f.type === "number") Object.assign(input, {type: "number", min: f.min, max: f.max, step: "any"});
+        if (f.type === "area") input.rows = 3;
+        input.oninput = () => k.dirty = true;
+        label.append(el("span", "", f.label), input);
+        box.append(label);
+        k.input[f.k] = input;
+      }
+      box.append(tombol("Simpan", "primary", async () => {
+        const values = Object.fromEntries(sc.fields.map(f => [f.k, f.type === "bool" ? k.input[f.k].checked : k.input[f.k].value]));
+        if (await send("script", {id: sc.id, values})) { k.dirty = false; refresh(); }
+      }));
+      card.append(box);
+    }
+    $("scripts").append(card);
+  }
+  $("chips").replaceChildren(...["Semua", ...new Set(SCRIPT_UI.map(s => s.grup))].map(g =>
+    tombol(g, g === grup ? "on" : "", ev => { grup = g; for (const b of $("chips").children) b.classList.toggle("on", b === ev.target); saringScript(); })));
+}
+function saringScript() {
+  const q = $("cari").value.toLowerCase();
+  for (const {sc, card} of Object.values(kartuScript)) {
+    card.classList.toggle("hidden", !((grup === "Semua" || sc.grup === grup) && (sc.judul + " " + sc.ket).toLowerCase().includes(q)));
+  }
+}
+function renderScript(cfg) {
+  for (const k of Object.values(kartuScript)) {
+    const c = cfg[k.sc.id];
+    if (!k.sibuk) { k.sw.checked = !!c.on; k.card.classList.toggle("on", !!c.on); }
+    if (k.dirty) continue; // jangan timpa yang sedang diketik
+    for (const f of k.sc.fields) {
+      const input = k.input[f.k];
+      if (f.type === "bool") input.checked = !!c[f.k];
+      else if (document.activeElement !== input) input.value = c[f.k];
+    }
+  }
+}
+buatScript();
 let loading = false, again = false;
 async function refresh() {
   if (!me) return;
   if (loading) { again = true; return; }
   loading = true;
-  const admin = me.role === "admin";
   try {
-    devices = await call("/api/devices");
-    if (!admin) { me = (await call("/api/me")).user; labelWho(); }
-    if (admin) {
-      call("/api/users").then(d => renderUsers(d.users)).catch(() => {});
-    }
-    call("/api/settings").then(renderSettings).catch(() => {});
-    if (!devices.some(v => v.id === selected)) selected = devices[0] ? devices[0].id : "";
-    const states = await Promise.all(devices.map(v => call(path(v.id, "state")).catch(e => { if (e.auth) throw e; return null; })));
-    devices.forEach((v, i) => { if (v.owner === me.username && states[i]) for (const a of states[i].accounts) namaAkun.set(String(a.id), a.name); });
-    renderShift();
-    $("devs").replaceChildren(...devices.map((v, i) => {
-      const s = states[i], tile = el("button", "phone" + (v.id === selected ? " on" : ""));
-      tile.onclick = () => pick(v.id);
-      tile.setAttribute("aria-pressed", v.id === selected);
-      // layar mini: susunan kotaknya sama dengan grid jendela Roblox
-      const screen = el("span", "screen"), accs = s ? s.accounts : [];
-      screen.style.setProperty("--cols", Math.ceil(Math.sqrt(accs.length || 1)));
-      screen.append(...accs.map(a => el("i", warna(a.status))));
-      const ringkas = !s ? "Offline" : (s.running ? "Berjalan, " : "Berhenti, ") + accs.filter(a => a.status === "In game").length + "/" + accs.length + " in game";
-      tile.append(el("b", "", v.name), el("small", "", admin ? "Milik " + v.owner : ""), el("small", s ? "" : "danger", ringkas), screen);
-      return tile;
-    }));
-    const i = devices.findIndex(v => v.id === selected), d = states[i];
-    $("title").textContent = i < 0 ? "Perangkat" : devices[i].name;
-    $("del").hidden = i < 0;
-    if (i < 0) {
-      $("list").replaceChildren(el("p", "dim", admin
-        ? "Belum ada HP yang tersambung. Minta user menjalankan hub_user.js di HP mereka."
-        : "Belum ada HP yang tersambung. Jalankan hub_user.js di HP kamu dan login dengan akun ini."));
-      $("log").textContent = $("info").textContent = "";
-      throw 0;
-    }
-    if (!d) { $("list").replaceChildren(); $("log").textContent = ""; $("info").textContent = "HP offline."; throw 0; }
-    const fmtRam = mb => mb == null ? "Tidak tersedia" : mb.toLocaleString("id-ID") + " MB";
-    const fmtCpu = value => value == null || !Number.isFinite(Number(value))
-      ? "Tidak tersedia" : Number(value).toFixed(1) + "%";
-    $("info").textContent = (d.running ? "Berjalan" : "Berhenti") + " | Server: " + d.server
-      + (d.fps ? " | FPS " + d.fps + ", resolusi " + d.res : "")
-      + " | CPU device: " + fmtCpu(d.cpu?.usagePercent)
-      + " | RAM device: " + fmtRam(d.ram?.usedMb) + " terpakai / "
-      + fmtRam(d.ram?.availableMb) + " tersedia / " + fmtRam(d.ram?.totalMb) + " total";
-    $("list").replaceChildren(...d.accounts.map(a => {
-      const row = el("div", "acc"), info = el("div", "");
-      info.append(el("b", "", a.name), el("br", ""), el("small", "",
-        "RAM client: " + (a.ramMb == null ? "Tidak tersedia" : a.ramMb.toLocaleString("id-ID") + " MB")
-        + " | Rejoin " + a.rejoins
-        + (a.checked === null ? ", belum dicek" : ", dicek " + a.checked + " dtk lalu")));
-      const rejoin = el("button", "", "Rejoin");
-      rejoin.disabled = !d.running;
-      rejoin.onclick = () => send("rejoin", {userId: a.id});
-      const del = el("button", "danger", "Hapus");
-      del.onclick = () => { if (confirm("Hapus " + a.name + "?")) send("remove", {userId: a.id}); };
-      row.append(info, el("span", "badge " + warna(a.status), a.status), rejoin, del);
-      return row;
-    }));
-    if (!d.accounts.length) $("list").append(el("p", "dim", "Belum ada akun. Buka Tambah akun Roblox untuk mengisinya."));
-    $("log").textContent = d.logs.join("\\n");
-  } catch (e) { if (!(e && e.auth) && e !== 0) $("info").textContent = "Tidak tersambung."; }
+    const d = await call("/api/data?owner=" + encodeURIComponent(ownerPilih));
+    me = d.me;
+    $("who").textContent = me.username + " (" + me.role + ")";
+    data = d;
+    renderSetting(d);
+    renderInventory(d);
+    // pengaturan selalu milik sendiri
+    const sendiri = d.owner === me.username ? d : await call("/api/data");
+    akunSendiri = sendiri.accounts;
+    renderSettings(sendiri.settings);
+    renderScript(sendiri.settings.script);
+  } catch (e) { if (!e.auth) $("msg").textContent = "Tidak tersambung."; }
   loading = false;
   if (again) { again = false; refresh(); }
 }
 async function boot() {
-  try { me = (await call("/api/me")).user; tampilApp(); }
-  catch (e) { if (!e.auth) tampilLogin(); }
+  try { me = (await call("/api/data")).me; tampilApp(); }
+  catch (e) { tampilLogin(); }
 }
 boot(); setInterval(refresh, 5000);
 </script>`;
@@ -962,12 +1191,10 @@ async function bacaBody(req) {
     let raw = "";
     for await (const chunk of req) {
         raw += chunk;
-        if (raw.length > 100000) throw new Error("Data terlalu besar.");
+        if (raw.length > 500000) throw new Error("Data terlalu besar.");
     }
     return JSON.parse(raw || "{}");
 }
-
-const KOMANDO_HP = "state|start|stop|accounts|remove|rejoin";
 
 function utama() {
 require("http").createServer(async (req, res) => {
@@ -1009,41 +1236,20 @@ require("http").createServer(async (req, res) => {
             return reply(200, { message: "Keluar." }, { "Set-Cookie": "sid=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0" });
         }
 
-        // HP user melapor memakai login user (admin juga boleh menjalankan hub_user.js)
+        // HP engine melapor memakai login user (admin juga boleh menjalankan hub_user.js)
         if (url.pathname === "/api/agent") return reply(200, lapor(me, body));
 
-        if (url.pathname === "/api/devices") {
-            return reply(200, [...agents]
-                .filter(([, a]) => admin || a.owner === me.username)
-                .map(([id, a]) => ({ id, name: a.name, owner: a.owner, online: online(a) })));
-        }
-
-        // /api/d/<id>/<perintah>: admin ke semua HP, user hanya ke HP miliknya
-        const m = url.pathname.match(new RegExp("^/api/d/(\\w+)/(" + KOMANDO_HP + ")$"));
-        if (m) {
-            const dev = agents.get(m[1]);
-            if (!dev) throw new Error("HP tidak ditemukan.");
-            if (!admin && dev.owner !== me.username) return reply(403, { message: "Itu bukan HP kamu." });
-            if (m[2] === "state") {
-                if (!online(dev)) throw new Error("Offline");
-                return reply(200, dev.state);
-            }
-            return reply(200, await perintah(dev, m[2], body));
-        }
+        // Admin boleh melihat dan mengatur akun/HP milik user lain lewat parameter owner
+        const minta = admin && (body.owner || url.searchParams.get("owner"));
+        const owner = (minta && findUser(load(), minta)?.username) || me.username;
 
         const nama = url.pathname.slice(5);
-        if (nama === "device-remove") {
-            const dev = agents.get(String(body.id));
-            if (!dev) throw new Error("HP tidak ditemukan.");
-            if (!admin && dev.owner !== me.username) return reply(403, { message: "Itu bukan HP kamu." });
-            agents.delete(String(body.id));
-            return reply(200, { message: "HP dihapus dari daftar." });
+        if (nama === "data") return reply(200, { me, ...dataPanel(owner) });
+        if (req.method === "POST" && nama === "akun-tambah") return reply(200, { message: await tambahAkun(owner, body.text) });
+        if (req.method === "POST" && ["akun-hapus", "rejoin", "run", "device-remove"].includes(nama)) {
+            return reply(200, { message: aksiAkun(nama, body, owner) });
         }
-        if (nama === "settings") {
-            const st = settingsHub(me.username);
-            return reply(200, { server: st.server?.type || "belum diisi", features: st.features, shift: st.shift, fps: st.fps, res: st.res, webhook: !!(load().userSettings || {})[me.username]?.webhook });
-        }
-        if (["server", "webhook", "fitur", "shift", "grafik"].includes(nama)) {
+        if (["server", "webhook", "fitur", "shift", "grafik", "script"].includes(nama)) {
             // fitur, server, dan webhook milik masing-masing user, tidak memengaruhi user lain
             return reply(200, { message: await aksiHub(nama, body, me.username) });
         }
