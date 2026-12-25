@@ -950,7 +950,14 @@ function terimaInventory() {
                 if (req.method !== "POST" || req.url !== "/inv") throw new Error("tidak dikenal");
                 const d = JSON.parse(raw);
                 if (!load().accounts.some(a => a.userId === d.userId)) throw new Error("akun tidak dikenal");
-                inventory[d.userId] = { gems: d.gems, level: d.level, items: d.items };
+                inventory[d.userId] = {
+                    gems: d.gems,
+                    level: d.level,
+                    items: d.items,
+                    status: typeof d.status === "string" ? d.status.slice(0, 120) : "",
+                    teamPower: (typeof d.teamPower === "string" || typeof d.teamPower === "number")
+                        ? String(d.teamPower).slice(0, 40) : ""
+                };
                 res.end("ok");
             } catch { res.statusCode = 400; res.end("ditolak"); }
         });
