@@ -831,7 +831,6 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:240px;overflow:auto;f
 <nav id="side">
 <h1>Roblox Hub</h1>
 <button data-t="setting" onclick="tab('setting')">Setting</button>
-<button data-t="script" onclick="tab('script')">Script</button>
 <button data-t="inventory" onclick="tab('inventory')">Inventory</button>
 <div class="bawah"><small id="who"></small><button onclick="gantiPw()">Password</button><button onclick="keluar()">Keluar</button></div>
 </nav>
@@ -870,14 +869,6 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:240px;overflow:auto;f
 <details><summary>Log HP</summary><div id="logs"></div></details>
 </div>
 
-<div data-tab="script">
-<h2>Script di dalam game</h2>
-<p class="dim">Berlaku untuk semua akun milikmu. Perubahan sampai ke game dalam belasan detik, tanpa rejoin.</p>
-<input id="cari" placeholder="Cari script" oninput="saringScript()">
-<div class="chips" id="chips"></div>
-<div id="scripts"></div>
-</div>
-
 <div data-tab="inventory">
 <div class="stats" id="stats"></div>
 <section><h2>Per akun</h2><div class="scroll"><table id="inv"></table></div>
@@ -909,8 +900,7 @@ function tab(t) {
   tabAktif = t;
   for (const e of document.querySelectorAll("[data-tab]")) e.classList.toggle("hidden", e.dataset.tab !== t);
   for (const b of document.querySelectorAll("#side [data-t]")) b.classList.toggle("on", b.dataset.t === t);
-  // setelan script selalu milik sendiri, jadi pilihan user disembunyikan di tab itu
-  $("pilih").classList.toggle("hidden", me?.role !== "admin" || t === "script");
+  $("pilih").classList.toggle("hidden", me?.role !== "admin");
 }
 async function tampilApp() {
   $("login").classList.add("hidden");
@@ -920,7 +910,6 @@ async function tampilApp() {
   $("pilih").classList.toggle("hidden", !admin);
   ownerPilih = me.username;
   shiftDirty = false; grafikDirty = false; shiftSig = "";
-  for (const k of Object.values(kartuScript)) k.dirty = false;
   tab("setting");
   if (admin) await muatUser();
   refresh();
@@ -1097,67 +1086,6 @@ function renderInventory(d) {
       ? [a.name, angka(a.inv.level), angka(a.inv.gems), ...items.map(k => angka(a.inv.items[k] || 0)), angka(hero(a.inv)), lalu(a.inv.at)]
       : [a.name, "-", "-", ...items.map(() => "-"), "-", "belum ada"])));
 }
-const SCRIPT_UI = ${JSON.stringify(SCRIPTS)};
-let grup = "Semua";
-const kartuScript = {};
-function buatScript() {
-  for (const sc of SCRIPT_UI) {
-    const card = el("div", "sc"), atas = el("div", "bar"), teks = el("div"), sw = el("input");
-    sw.type = "checkbox";
-    sw.setAttribute("aria-label", sc.judul);
-    teks.append(el("b", "", sc.judul), el("br"), el("small", "", sc.ket));
-    atas.append(teks, sw);
-    card.append(atas);
-    const k = kartuScript[sc.id] = { sc, card, sw, input: {}, dirty: false, sibuk: false };
-    sw.onchange = async () => {
-      k.sibuk = true;
-      await send("script", {id: sc.id, on: sw.checked});
-      k.sibuk = false;
-      refresh();
-    };
-    if (sc.fields.length) {
-      const box = el("details");
-      box.append(el("summary", "", "Atur"));
-      for (const f of sc.fields) {
-        const label = el("label", f.type === "bool" ? "tg" : ""), input = el(f.type === "area" ? "textarea" : "input");
-        if (f.type === "bool") input.type = "checkbox";
-        else if (f.type === "number") Object.assign(input, {type: "number", min: f.min, max: f.max, step: "any"});
-        if (f.type === "area") input.rows = 3;
-        input.oninput = () => k.dirty = true;
-        label.append(el("span", "", f.label), input);
-        box.append(label);
-        k.input[f.k] = input;
-      }
-      box.append(tombol("Simpan", "primary", async () => {
-        const values = Object.fromEntries(sc.fields.map(f => [f.k, f.type === "bool" ? k.input[f.k].checked : k.input[f.k].value]));
-        if (await send("script", {id: sc.id, values})) { k.dirty = false; refresh(); }
-      }));
-      card.append(box);
-    }
-    $("scripts").append(card);
-  }
-  $("chips").replaceChildren(...["Semua", ...new Set(SCRIPT_UI.map(s => s.grup))].map(g =>
-    tombol(g, g === grup ? "on" : "", ev => { grup = g; for (const b of $("chips").children) b.classList.toggle("on", b === ev.target); saringScript(); })));
-}
-function saringScript() {
-  const q = $("cari").value.toLowerCase();
-  for (const {sc, card} of Object.values(kartuScript)) {
-    card.classList.toggle("hidden", !((grup === "Semua" || sc.grup === grup) && (sc.judul + " " + sc.ket).toLowerCase().includes(q)));
-  }
-}
-function renderScript(cfg) {
-  for (const k of Object.values(kartuScript)) {
-    const c = cfg[k.sc.id];
-    if (!k.sibuk) { k.sw.checked = !!c.on; k.card.classList.toggle("on", !!c.on); }
-    if (k.dirty) continue; // jangan timpa yang sedang diketik
-    for (const f of k.sc.fields) {
-      const input = k.input[f.k];
-      if (f.type === "bool") input.checked = !!c[f.k];
-      else if (document.activeElement !== input) input.value = c[f.k];
-    }
-  }
-}
-buatScript();
 let loading = false, again = false;
 async function refresh() {
   if (!me) return;
@@ -1174,7 +1102,6 @@ async function refresh() {
     const sendiri = d.owner === me.username ? d : await call("/api/data");
     akunSendiri = sendiri.accounts;
     renderSettings(sendiri.settings);
-    renderScript(sendiri.settings.script);
   } catch (e) { if (!e.auth) $("msg").textContent = "Tidak tersambung."; }
   loading = false;
   if (again) { again = false; refresh(); }
