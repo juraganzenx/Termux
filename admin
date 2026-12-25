@@ -532,11 +532,17 @@ function simpanInventory(cfg, owner, inv) {
     for (const [uid, d] of Object.entries(inv || {})) {
         if (!punya.has(uid) || !d) continue;
         const items = Object.fromEntries(Object.entries(d.items || {})
-            .filter(([k]) => /^[\w-]{1,40}$/.test(k)).slice(0, 50).map(([k, v]) => [k, bulat(v)]));
-        const baru = { gems: bulat(d.gems), level: bulat(d.level), items };
+            .filter(([k]) => /^[\\w-]{1,40}$/.test(k)).slice(0, 50).map(([k, v]) => [k, bulat(v)]));
+        // Status dan Team Power disimpan sebagai teks agar format seperti "12.5K" tetap utuh.
+        const status = String(d.status ?? "").slice(0, 100);
+        const teamPower = String(d.teamPower ?? "").slice(0, 50);
+        const baru = { gems: bulat(d.gems), level: bulat(d.level), items, status, teamPower };
         const lama = ((cfg.inv ||= {})[owner] ||= {})[uid];
         invDilihat.set(uid, Date.now());
-        if (lama && JSON.stringify({ gems: lama.gems, level: lama.level, items: lama.items }) === JSON.stringify(baru)) continue;
+        if (lama && JSON.stringify({
+            gems: lama.gems, level: lama.level, items: lama.items,
+            status: lama.status || "", teamPower: lama.teamPower || ""
+        }) === JSON.stringify(baru)) continue;
         cfg.inv[owner][uid] = { ...baru, at: Date.now() };
     }
 }
@@ -1072,20 +1078,25 @@ function renderSetting(d) {
 function renderInventory(d) {
   const items = [...new Set(d.accounts.flatMap(a => Object.keys(a.inv?.items || {})))].sort();
   const jumlah = fn => d.accounts.reduce((n, a) => n + (a.inv ? fn(a.inv) : 0), 0);
-  const hero = inv => Object.values(inv.items).reduce((x, y) => x + y, 0);
+  const hero = inv => Object.values(inv.items || {}).reduce((x, y) => x + y, 0);
   const label = k => k.replace(/^sc_/, "");
   const kartu = (judul, nilai) => { const c = el("section"); c.append(el("small", "", judul), el("b", "", angka(nilai))); return c; };
   $("stats").replaceChildren(
     kartu("Total gems", jumlah(i => i.gems)), kartu("Total hero", jumlah(hero)),
     ...items.map(k => kartu(label(k), jumlah(i => i.items[k] || 0))));
   const baris = (tag, sel) => { const tr = el("tr"); tr.append(...sel.map(x => el(tag, "", x))); return tr; };
-  const lalu = at => { const s = Math.round((Date.now() - at) / 1000); return s < 90 ? s + " dtk lalu" : s < 5400 ? Math.round(s / 60) + " mnt lalu" : Math.round(s / 3600) + " jam lalu"; };
+  const lalu = at => {
+    if (!at) return "-";
+    const s = Math.max(0, Math.round((Date.now() - at) / 1000));
+    return s < 90 ? s + " dtk lalu" : s < 5400 ? Math.round(s / 60) + " mnt lalu" : Math.round(s / 3600) + " jam lalu";
+  };
   $("inv").replaceChildren(
-    baris("th", ["Akun", "Level", "Gems", ...items.map(label), "Total hero", "Update"]),
+    baris("th", ["Akun", "Status", "Team Power", "Level", "Gems", ...items.map(label), "Total hero", "Update"]),
     ...d.accounts.map(a => baris("td", a.inv
-      ? [a.name, angka(a.inv.level), angka(a.inv.gems), ...items.map(k => angka(a.inv.items[k] || 0)), angka(hero(a.inv)), lalu(a.inv.at)]
-      : [a.name, "-", "-", ...items.map(() => "-"), "-", "belum ada"])));
+      ? [a.name, a.inv.status || "-", a.inv.teamPower || "-", angka(a.inv.level), angka(a.inv.gems), ...items.map(k => angka(a.inv.items?.[k] || 0)), angka(hero(a.inv)), lalu(a.inv.at)]
+      : [a.name, "-", "-", "-", "-", ...items.map(() => "-"), "-", "belum ada"])));
 }
+
 let loading = false, again = false;
 async function refresh() {
   if (!me) return;
