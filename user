@@ -145,22 +145,29 @@ function inject(acc) {
         const expires = now + 31536000000000n; // +1 tahun
         const value = acc.cookie.replace(/'/g, "''");
 
+        const isi = {
+            creation_utc: now, top_frame_site_key: "''", host_key: "'.roblox.com'", name: "'.ROBLOSECURITY'",
+            value: `'${value}'`, encrypted_value: "X''", path: "'/'", expires_utc: expires, is_secure: 1, is_httponly: 1,
+            last_access_utc: now, last_update_utc: now, has_expires: 1, is_persistent: 1, priority: 1, samesite: 0,
+            source_scheme: 2, source_port: 443, is_same_party: 0
+        };
+        // Kolom tabel cookie beda-beda tiap versi Android WebView, jadi baca dulu lalu isi yang ada saja.
+        // Format PRAGMA: cid|nama|tipe|notnull|default|pk
+        const kolom = execFileSync("sqlite3", ["-bail", "-list", "-noheader", "-separator", "|", tmp, "PRAGMA table_info(cookies)"], { stdio: "pipe" })
+            .toString().trim().split("\n").filter(Boolean).map(b => b.split("|"));
+        if (!kolom.length) throw new Error("tabel cookies tidak ada, buka Roblox ini minimal sekali");
+        const nama = [], nilai = [];
+        for (const [, n, tipe, wajib, bawaan] of kolom) {
+            let v = isi[n];
+            // kolom baru yang wajib diisi dan tidak punya nilai bawaan: pakai nilai kosong
+            if (v === undefined && wajib === "1" && !bawaan) v = /INT/i.test(tipe) ? 0 : /BLOB/i.test(tipe) ? "X''" : "''";
+            if (v !== undefined) { nama.push(n); nilai.push(String(v)); }
+        }
+
         const sql = `.timeout 5000
 BEGIN;
 DELETE FROM cookies WHERE name='.ROBLOSECURITY';
-INSERT INTO cookies (
-  creation_utc, top_frame_site_key, host_key, name, value,
-  encrypted_value, path, expires_utc, is_secure, is_httponly,
-  last_access_utc, last_update_utc,
-  has_expires, is_persistent, priority, samesite,
-  source_scheme, source_port, is_same_party
-)
-VALUES (
-  ${now}, '', '.roblox.com', '.ROBLOSECURITY', '${value}',
-  X'', '/', ${expires}, 1, 1,
-  ${now}, ${now},
-  1, 1, 1, 0, 2, 443, 0
-);
+INSERT INTO cookies (${nama.join(", ")}) VALUES (${nilai.join(", ")});
 COMMIT;
 `;
         execFileSync("sqlite3", ["-bail", tmp], { input: sql, stdio: "pipe" });
