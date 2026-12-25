@@ -1207,7 +1207,7 @@ require("http").createServer(async (req, res) => {
         if (req.method === "POST" && ["akun-hapus", "rejoin", "run", "device-remove"].includes(nama)) {
             return reply(200, { message: aksiAkun(nama, body, owner) });
         }
-        if (["server", "webhook", "fitur", "shift", "grafik", "script"].includes(nama)) {
+        if (["server", "webhook", "fitur", "shift", "grafik", "split", "script"].includes(nama)) {
             // fitur, server, dan webhook milik masing-masing user, tidak memengaruhi user lain
             return reply(200, { message: await aksiHub(nama, body, me.username) });
         }
