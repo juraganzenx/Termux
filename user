@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // ROBLOX HUB - SCRIPT ENGINE (jalan di HP, Termux + root, Node 18+)
-// HP ini hanya mesin: daftar akun dikirim panel admin (maksimal 6 per HP, split 3x2).
+// HP ini hanya mesin: daftar akun dikirim panel admin (jumlah per HP mengikuti setting Split di panel).
 
 const fs = require("fs");
 const path = require("path");
@@ -10,8 +10,8 @@ const { execFileSync, spawn } = require("child_process");
 const BASE = path.join(process.env.HOME, ".roblox_dashboard");
 const CONFIG = path.join(BASE, "config.json");
 
-// Slot 1 = clienu, slot 2 = clienv, dst. Satu HP = 6 slot tetap.
-const SLOT = 6;
+// Slot 1 = clienu, slot 2 = clienv, dst. Jumlah slot diatur di panel (Split).
+const jumlahSlot = () => load().split || 6;
 const PACKAGES = [..."uvwxyzsrqp"].map(c => "com.roblox.clien" + c);
 const INV_PORT = Number(process.env.INV_PORT) || 3001; // script Lua mengirim data ke sini
 
@@ -788,8 +788,9 @@ async function sinkron(id) {
     for (const c of daftar) {
         if (id !== run) return;
         let acc = aktif.get(c.userId);
+        if (acc) acc.total = jumlahSlot();
         if (!acc) {
-            acc = { ...c, total: SLOT, shiftOff: true };
+            acc = { ...c, total: jumlahSlot(), shiftOff: true };
             aktif.set(c.userId, acc);
             try { await whoami(acc.cookie); }
             catch (e) {
@@ -917,7 +918,7 @@ function stop() {
 // Daftar akun terbaru dari panel. Akun yang dicabut atau pindah slot langsung ditutup.
 function terapkanAkun(akun, akunV) {
     const cfg = load();
-    const baru = akun.filter(a => a.slot >= 0 && a.slot < SLOT).map(a => {
+    const baru = akun.filter(a => a.slot >= 0 && a.slot < jumlahSlot()).map(a => {
         const lama = cfg.accounts.find(x => x.userId === a.userId);
         const pkg = PACKAGES[a.slot];
         return { ...a, package: pkg, injected: !!lama?.injected && lama.cookie === a.cookie && lama.package === pkg };
@@ -927,7 +928,7 @@ function terapkanAkun(akun, akunV) {
         if (PACKAGES.includes(lama.package) && (!b || b.package !== lama.package || b.cookie !== lama.cookie)) tutup(lama.package);
     }
     save({ ...cfg, accounts: baru, akunV });
-    console.log(`[Admin] Daftar akun diperbarui: ${baru.length}/${SLOT} slot terisi.`);
+    console.log(`[Admin] Daftar akun diperbarui: ${baru.length}/${jumlahSlot()} slot terisi.`);
 }
 
 // ---------- DATA DARI SCRIPT LUA ----------
@@ -950,14 +951,7 @@ function terimaInventory() {
                 if (req.method !== "POST" || req.url !== "/inv") throw new Error("tidak dikenal");
                 const d = JSON.parse(raw);
                 if (!load().accounts.some(a => a.userId === d.userId)) throw new Error("akun tidak dikenal");
-                inventory[d.userId] = {
-                    gems: d.gems,
-                    level: d.level,
-                    items: d.items,
-                    status: typeof d.status === "string" ? d.status.slice(0, 120) : "",
-                    teamPower: (typeof d.teamPower === "string" || typeof d.teamPower === "number")
-                        ? String(d.teamPower).slice(0, 40) : ""
-                };
+                inventory[d.userId] = { gems: d.gems, level: d.level, items: d.items };
                 res.end("ok");
             } catch { res.statusCode = 400; res.end("ditolak"); }
         });
@@ -1130,6 +1124,7 @@ let settingsV = 0;
 function terapkanSettings(s) {
     const cfg = load();
     cfg.server = s.server || null;
+    cfg.split = s.split || 6;
     cfg.features = s.features || {};
     cfg.script = s.script || null;
     cfg.shift = s.shift || null;
