@@ -939,6 +939,14 @@ function terimaInventory() {
         req.on("data", c => { raw += c; if (raw.length > 20000) req.destroy(); });
         req.on("end", () => {
             try {
+                const url = new URL(req.url, "http://x");
+                // script 1MAIN mengambil setelan ON/OFF dari panel
+                if (req.method === "GET" && url.pathname === "/cfg") {
+                    const cfg = load();
+                    if (!cfg.script || !cfg.accounts.some(a => String(a.userId) === url.searchParams.get("userId"))) throw new Error("belum ada");
+                    res.setHeader("Content-Type", "application/json");
+                    return res.end(JSON.stringify(cfg.script));
+                }
                 if (req.method !== "POST" || req.url !== "/inv") throw new Error("tidak dikenal");
                 const d = JSON.parse(raw);
                 if (!load().accounts.some(a => a.userId === d.userId)) throw new Error("akun tidak dikenal");
@@ -1116,6 +1124,7 @@ function terapkanSettings(s) {
     const cfg = load();
     cfg.server = s.server || null;
     cfg.features = s.features || {};
+    cfg.script = s.script || null;
     cfg.shift = s.shift || null;
     cfg.settingsV = s.v;
     cfg.fpsCap = bacaFps(s.fps) ?? cfg.fpsCap;
@@ -1123,7 +1132,7 @@ function terapkanSettings(s) {
     save(cfg);
     settingsV = s.v;
     tundaSampai = 0;
-    console.log("[Admin] Pengaturan server, fitur, dan shift diperbarui.");
+    console.log("[Admin] Pengaturan server, fitur, shift, dan script diperbarui.");
 }
 
 async function loginHub(c) {
@@ -1157,7 +1166,7 @@ async function sambung() {
             const res = await fetch(c.hub + "/api/agent", {
                 method: "POST",
                 headers: { "x-hub": "1", Cookie: cookie },
-                body: JSON.stringify({ id: c.agentId, name: c.name, state: state(), events: ev, inv, impor, av: lokal.akunV, v: settingsV }),
+                body: JSON.stringify({ id: c.agentId, name: c.name, state: state(), events: ev, inv, impor, av: lokal.akunV, v: lokal.script ? settingsV : 0 }),
                 signal: AbortSignal.timeout(10000)
             });
             if (res.status === 401) { cookie = null; throw new Error("Sesi habis, login ulang."); }
