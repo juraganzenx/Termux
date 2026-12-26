@@ -656,12 +656,13 @@ function simpanInventory(cfg, owner, inv) {
         // Status dan Team Power disimpan sebagai teks agar format seperti "12.5K" tetap utuh.
         const status = String(d.status ?? "").slice(0, 100);
         const teamPower = String(d.teamPower ?? "").slice(0, 50);
-        const baru = { gems: bulat(d.gems), level: bulat(d.level), items, status, teamPower };
+        const team = (Array.isArray(d.team) ? d.team : []).slice(0, 4).map(x => String(x).slice(0, 60));
+        const baru = { gems: bulat(d.gems), level: bulat(d.level), items, status, teamPower, team };
         const lama = ((cfg.inv ||= {})[owner] ||= {})[uid];
         invDilihat.set(uid, Date.now());
         if (lama && JSON.stringify({
             gems: lama.gems, level: lama.level, items: lama.items,
-            status: lama.status || "", teamPower: lama.teamPower || ""
+            status: lama.status || "", teamPower: lama.teamPower || "", team: lama.team || []
         }) === JSON.stringify(baru)) continue;
         cfg.inv[owner][uid] = { ...baru, at: Date.now() };
     }
@@ -1283,6 +1284,12 @@ function renderSamping(d) {
   const n = k => d.accounts.filter(a => kelompok(a.status) === k).length;
   $("ringkas").replaceChildren(kartu("Total akun", d.accounts.length), kartu("Running", n("Running")), kartu("Waiting", n("Waiting")), kartu("Butuh perhatian", n("Butuh perhatian")));
 }
+function selStatus(a) {
+  const d = el("div");
+  d.append(el("span", "badge " + warna(a.status), a.status));
+  if (a.inv?.team?.length) d.append(el("small", "", "Team: " + a.inv.team.join(", ")));
+  return d;
+}
 function renderTabel() {
   if (!data) return;
   const semua = akunFolder(), q = $("cari").value.trim().toLowerCase();
@@ -1296,7 +1303,7 @@ function renderTabel() {
   $("tabel").replaceChildren(
     baris("th", [cek(tampil.length > 0 && tampil.every(a => dipilih.has(String(a.id))), on => { for (const a of tampil) on ? dipilih.add(String(a.id)) : dipilih.delete(String(a.id)); renderTabel(); }), "Akun", "Status", "HP / slot", "RAM (MB)", "Rejoin"]),
     ...tampil.map(a => baris("td", [cek(dipilih.has(String(a.id)), on => { on ? dipilih.add(String(a.id)) : dipilih.delete(String(a.id)); renderTabel(); }),
-      a.name, el("span", "badge " + warna(a.status), a.status), a.device ? hp[a.device] + " / " + (a.slot + 1) : "-", angka(a.ramMb), String(a.rejoins)])));
+      a.name, selStatus(a), a.device ? hp[a.device] + " / " + (a.slot + 1) : "-", angka(a.ramMb), String(a.rejoins)])));
   $("jumlahpilih").textContent = tampil.length ? dipilih.size + " dipilih" : "Tidak ada akun.";
 }
 function renderFolder(d) {
@@ -1456,10 +1463,10 @@ function tabelInv(tabel, akun) {
     return s < 90 ? s + " dtk lalu" : s < 5400 ? Math.round(s / 60) + " mnt lalu" : Math.round(s / 3600) + " jam lalu";
   };
   tabel.replaceChildren(
-    baris("th", ["Akun", "Status", "Team Power", "Level", "Gems", ...items.map(label), "Total hero", "Update"]),
+    baris("th", ["Akun", "Status", "Team", "Team Power", "Level", "Gems", ...items.map(label), "Total hero", "Update"]),
     ...akun.map(a => baris("td", a.inv
-      ? [a.name, a.inv.status || "-", a.inv.teamPower || "-", angka(a.inv.level), angka(a.inv.gems), ...items.map(k => angka(a.inv.items?.[k] || 0)), angka(hero(a.inv)), lalu(a.inv.at)]
-      : [a.name, "-", "-", "-", "-", ...items.map(() => "-"), "-", "belum ada"])));
+      ? [a.name, a.inv.status || "-", a.inv.team?.join(", ") || "-", a.inv.teamPower || "-", angka(a.inv.level), angka(a.inv.gems), ...items.map(k => angka(a.inv.items?.[k] || 0)), angka(hero(a.inv)), lalu(a.inv.at)]
+      : [a.name, "-", "-", "-", "-", "-", ...items.map(() => "-"), "-", "belum ada"])));
 }
 
 let loading = false, again = false;
