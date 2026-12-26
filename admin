@@ -355,7 +355,7 @@ function migrasiPengaturan() {
     save(cfg);
 }
 
-function setServer(username, { value }) {
+function bacaServer(value) {
     let text = String(value || "").trim();
     if (/^(www\.)?roblox\.com\//i.test(text)) text = "https://" + text;
     let type = "private";
@@ -367,6 +367,11 @@ function setServer(username, { value }) {
         type = "public";
         link = `https://www.roblox.com/games/start?placeId=${id}`;
     }
+    return { type, link };
+}
+
+function setServer(username, { value }) {
+    const { type, link } = bacaServer(value);
     ubahSettings(username, s => { s.server = { type, link }; });
     return `Server ${type} disimpan dan dikirim ke HP milikmu.`;
 }
@@ -508,11 +513,27 @@ const hpMilik = (cfg, owner) => Object.entries(cfg.devices || {})
     .filter(([, d]) => d.owner === owner)
     .sort((a, b) => a[1].createdAt - b[1].createdAt);
 
+// ---------- FOLDER PER GAME ----------
+const folderMilik = (cfg, owner) => (cfg.folders ||= {})[owner] ||= [];
+const folderDari = (cfg, owner, id) => (cfg.folders?.[owner] || []).find(f => f.id === id);
+const JEDA_LEPAS = 20000; // slot yang baru dilepas tidak langsung dibagi lagi, supaya HP lama sempat menutup akunnya
+
+function cariFolder(cfg, owner, id) {
+    const f = folderDari(cfg, owner, id);
+    if (!f) throw new Error("Folder tidak ditemukan.");
+    return f;
+}
+
 function bagiAkun(cfg, owner) {
     const list = cfg.akun?.[owner] || [];
     for (const a of list) if (a.device && !cfg.devices?.[a.device]) { delete a.device; delete a.slot; }
     for (const a of list) {
-        if (a.device) continue;
+        if (folderDari(cfg, owner, a.folder)?.run === false) {
+            if (a.device) { delete a.device; delete a.slot; a.lepas = Date.now(); }
+            continue;
+        }
+        if (a.device || Date.now() - (a.lepas || 0) < JEDA_LEPAS) continue;
+        delete a.lepas;
         for (const [id] of hpMilik(cfg, owner)) {
             if (!online(id)) continue;
             const terpakai = new Set(list.filter(x => x.device === id).map(x => x.slot));
@@ -586,7 +607,7 @@ function lapor(me, { id, name, state, events, inv, impor, av, v }) {
         kirimNotif(owner, `[${d.name} | ${owner}] ${String(e.text || "").slice(0, 300)}`);
     }
     const akun = (cfg.akun?.[owner] || []).filter(a => a.device === id)
-        .map(({ userId, username, cookie, slot }) => ({ userId, username, cookie, slot }));
+        .map(({ userId, username, cookie, slot, folder }) => ({ userId, username, cookie, slot, server: folderDari(cfg, owner, folder)?.server || undefined }));
     const akunV = crypto.createHash("sha1").update(JSON.stringify(akun)).digest("hex");
     const st = settingsHub(owner);
     return {
@@ -598,7 +619,7 @@ function lapor(me, { id, name, state, events, inv, impor, av, v }) {
     };
 }
 
-async function tambahAkun(owner, text) {
+async function tambahAkun(owner, text, folder) {
     const lines = String(text || "").split(/\r?\n/).map(l => l.trim()).filter(Boolean);
     if (!lines.length) throw new Error("Paste data akun dulu.");
     const parsed = lines.map((line, i) => {
@@ -629,17 +650,77 @@ async function tambahAkun(owner, text) {
     }
 
     const cfg = load();
+    if (folder) cariFolder(cfg, owner, folder);
     const list = (cfg.akun ||= {})[owner] ||= [];
     for (const baru of hasil) {
         const pemilik = Object.keys(cfg.akun).find(k => cfg.akun[k].some(a => a.userId === baru.userId));
         if (pemilik && pemilik !== owner) throw new Error(baru.username + " sudah dipakai user lain.");
         const lama = list.find(a => a.userId === baru.userId);
+        if (folder) baru.folder = folder;
         if (lama) Object.assign(lama, baru); else list.push(baru);
     }
     bagiAkun(cfg, owner);
     save(cfg);
     const antre = list.filter(a => !a.device).length;
     return `${hasil.length} akun disimpan.` + (antre ? ` ${antre} akun menunggu slot (sambungkan HP tambahan).` : "");
+}
+
+function aksiFolder(nama, body, owner) {
+    const cfg = load();
+    const list = folderMilik(cfg, owner);
+    if (nama === "folder-simpan") {
+        const judul = String(body.name || "").trim().slice(0, 40);
+        if (!judul) throw new Error("Isi nama game / folder.");
+        let server;
+        const teks = String(body.value || "").trim();
+        if (teks) server = bacaServer(teks);
+        let f = body.id ? cariFolder(cfg, owner, body.id) : null;
+        if (!f) {
+            if (list.length >= 30) throw new Error("Maksimal 30 folder.");
+            list.push(f = { id: crypto.randomBytes(6).toString("hex"), server: null, run: false });
+        }
+        f.name = judul;
+        if (server) f.server = server;
+        else if (body.hapusServer) f.server = null;
+        save(cfg);
+        return { message: "Folder " + judul + " disimpan.", id: f.id };
+    }
+    if (nama === "folder-hapus") {
+        const f = cariFolder(cfg, owner, body.id);
+        if ((cfg.akun?.[owner] || []).some(a => a.folder === f.id)) throw new Error("Folder masih berisi akun. Pindahkan atau hapus akunnya dulu.");
+        cfg.folders[owner] = list.filter(x => x !== f);
+        save(cfg);
+        return { message: "Folder dihapus." };
+    }
+    if (nama === "folder-run") {
+        const f = cariFolder(cfg, owner, body.id);
+        f.run = !!body.jalan;
+        if (f.run) {
+            setelanUser(cfg, owner).run = true;
+            for (const [, d] of hpMilik(cfg, owner)) d.jalan = true;
+        }
+        bagiAkun(cfg, owner);
+        save(cfg);
+        return { message: f.name + (f.run ? " dimulai." : " dihentikan.") };
+    }
+    // akun-banyak: aksi untuk akun yang dipilih
+    const ids = new Set((Array.isArray(body.ids) ? body.ids : []).map(String));
+    const dipilih = (cfg.akun?.[owner] || []).filter(a => ids.has(String(a.userId)));
+    if (!dipilih.length) throw new Error("Pilih akun dulu.");
+    if (body.aksi === "pindah") {
+        if (body.folder) cariFolder(cfg, owner, body.folder);
+        for (const a of dipilih) { if (body.folder) a.folder = body.folder; else delete a.folder; }
+    } else if (body.aksi === "hapus") {
+        cfg.akun[owner] = cfg.akun[owner].filter(a => !dipilih.includes(a));
+        for (const a of dipilih) delete cfg.inv?.[owner]?.[a.userId];
+    } else if (body.aksi === "rejoin") {
+        const bisa = dipilih.filter(a => online(a.device));
+        for (const a of bisa) agents.get(a.device).rejoin.push(a.userId);
+        return { message: "Rejoin dikirim ke " + bisa.length + " akun." };
+    } else throw new Error("Aksi tidak dikenal.");
+    bagiAkun(cfg, owner);
+    save(cfg);
+    return { message: dipilih.length + " akun " + (body.aksi === "hapus" ? "dihapus." : "dipindah.") };
 }
 
 function aksiAkun(nama, body, owner) {
@@ -653,6 +734,8 @@ function aksiAkun(nama, body, owner) {
         } else {
             setelanUser(cfg, owner).run = jalan;
             for (const [, d] of hpMilik(cfg, owner)) d.jalan = jalan;
+            for (const f of folderMilik(cfg, owner)) f.run = jalan;
+            bagiAkun(cfg, owner);
         }
         save(cfg);
         return jalan ? "Perintah mulai dikirim." : "Perintah stop dikirim.";
@@ -692,10 +775,12 @@ function dataPanel(owner) {
     const accounts = (cfg.akun?.[owner] || []).map(a => {
         const hp = devices.find(d => d.id === a.device);
         const s = hp?.online ? agents.get(a.device).state?.accounts?.find(x => x.id === a.userId) : null;
+        const berhenti = folderDari(cfg, owner, a.folder)?.run === false;
         const inv = cfg.inv?.[owner]?.[a.userId];
         return {
             id: a.userId, name: a.username, device: a.device || null, slot: a.slot ?? null,
-            status: !hp ? "Menunggu slot" : !hp.online ? "HP offline" : s?.status || "Menunggu",
+            folder: a.folder || "",
+            status: berhenti ? "Berhenti" : !hp ? "Menunggu slot" : !hp.online ? "HP offline" : s?.status || "Menunggu",
             ramMb: s?.ramMb ?? null, rejoins: s?.rejoins || 0,
             inv: inv ? { ...inv, at: invDilihat.get(String(a.userId)) || inv.at } : null
         };
@@ -703,6 +788,7 @@ function dataPanel(owner) {
     const st = settingsHub(owner);
     return {
         owner, devices, accounts,
+        folders: (cfg.folders?.[owner] || []).map(f => ({ id: f.id, name: f.name, run: f.run !== false, server: f.server?.type || "" })),
         settings: { server: st.server?.type || "belum diisi", features: st.features, shift: st.shift, script: st.script, fps: st.fps, res: st.res, webhook: !!cfg.userSettings?.[owner]?.webhook }
     };
 }
@@ -770,8 +856,7 @@ function mulai() {
 // ---------- HALAMAN ----------
 const PAGE = `<!doctype html><html lang="id"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Roblox Hub</title>
 <style>
-:root{color-scheme:light dark;--bg:#f3f5fb;--card:#fff;--text:#141b30;--dim:#69728d;--line:#e3e7f2;--accent:#5b5bf6;--accent2:#8b5cf6;--soft:#eeeefe;--ok:#0f9f6e;--warn:#b87400;--bad:#d63b55;--shadow:0 1px 2px #1420500d,0 8px 24px #1420500a}
-@media(prefers-color-scheme:dark){:root{--bg:#0b0f1c;--card:#131a2e;--text:#e9ecf8;--dim:#929dbf;--line:#232c47;--accent:#7d7dff;--accent2:#a97bff;--soft:#1d2242;--ok:#3ddc9a;--warn:#ffc04d;--bad:#ff7187;--shadow:none}}
+:root{color-scheme:light;--bg:#eef4fd;--card:#fff;--text:#10213f;--dim:#62718f;--line:#dbe6f6;--accent:#1463d9;--side:#0d55bd;--soft:#e7f0fe;--gold:#ffcc24;--ok:#0d9b63;--warn:#b26f00;--bad:#d3304c}
 *{box-sizing:border-box}
 body{font:14px/1.55 Inter,system-ui,sans-serif;background:var(--bg);color:var(--text);margin:0}
 h1{font-size:18px;margin:0;letter-spacing:-.02em}h2{font-size:16px;margin:0 0 6px;letter-spacing:-.01em}
@@ -823,6 +908,21 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:240px;overflow:auto;f
 .center{max-width:380px;margin:12vh auto 0}.center form>*{width:100%}
 #msg{position:fixed;left:16px;right:16px;bottom:16px;max-width:600px;margin:auto;padding:12px 16px;border-radius:12px;background:var(--text);color:var(--bg);box-shadow:0 8px 30px #0004}
 #msg:empty{display:none}
+#side{background:var(--side);border:0;color:#fff;overflow-y:auto;width:224px}
+#side h1{color:#fff}#side h1 b{display:inline-block;background:var(--gold);color:#10213f;border-radius:8px;padding:0 7px;margin-right:8px}
+#side button{color:#d8e6ff}#side button:hover{background:#ffffff1f}#side button.on{background:#fff;color:var(--accent)}
+#side .judul{font-size:11px;color:#a9c6f5;padding:12px 12px 2px}
+#side #baru{background:var(--gold);color:#10213f;text-align:center}
+#side .bawah small{color:#a9c6f5;padding:0 12px}
+#sidefolder{display:flex;flex-direction:column;gap:2px}
+.primary,.chips button.on{background:var(--accent)}.gold{background:var(--gold);border-color:var(--gold);color:#10213f}
+.tabs{display:flex;gap:4px;border-bottom:1px solid var(--line);margin:8px 0 14px;overflow-x:auto}
+.tabs button{border:0;border-radius:0;background:none;border-bottom:3px solid transparent;color:var(--dim)}.tabs button.on{color:var(--accent);border-bottom-color:var(--accent)}
+.langkah{display:flex;gap:8px;justify-content:center;margin:6px 0 16px}.langkah span{padding:4px 14px;border-radius:99px;background:var(--card);border:1px solid var(--line);color:var(--dim)}.langkah span.on{background:var(--accent);border-color:var(--accent);color:#fff}
+.alat{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:8px}.alat input,.alat select{width:auto;flex:1;min-width:150px;margin:0}
+#tabel input[type=checkbox]{appearance:auto;width:16px;height:16px;border-radius:4px}#tabel input[type=checkbox]::after{display:none}
+#tabel td,#tabel th{text-align:left;position:static}
+@media(max-width:700px){#app{display:block}#side{position:static;width:auto;height:auto;flex-direction:row;flex-wrap:wrap;padding:10px}#side h1{width:100%;font-size:16px;padding:0;text-align:left}#side button{width:auto;font-size:13px;padding:7px 11px}#side .judul{display:none}#sidefolder{flex-direction:row;flex-wrap:wrap}#side .bawah{margin:0;flex-direction:row}#side .bawah small{display:none}main{padding:12px 10px 90px}}
 </style>
 
 <div id="login" class="hidden"><section class="center">
@@ -835,24 +935,59 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:240px;overflow:auto;f
 
 <div id="app" class="hidden">
 <nav id="side">
-<h1>Roblox Hub</h1>
+<h1><b>R</b>Roblox Hub</h1>
+<button data-t="beranda" onclick="tab('beranda')">Beranda</button>
+<div class="judul">FOLDER GAME</div>
+<div id="sidefolder"></div>
+<button id="baru" onclick="folderBaru()">+ Folder baru</button>
+<div class="judul">LAINNYA</div>
+<button data-t="inventory" onclick="tab('inventory')">Hasil</button>
 <button data-t="setting" onclick="tab('setting')">Setting</button>
-<button data-t="inventory" onclick="tab('inventory')">Inventory</button>
 <div class="bawah"><small id="who"></small><button onclick="gantiPw()">Password</button><button onclick="keluar()">Keluar</button></div>
 </nav>
 <main>
 <div id="pilih" class="hidden"><label>Lihat akun, HP, dan inventory milik<select id="owner" onchange="gantiOwner()"></select></label></div>
 
+<div data-tab="beranda">
+<div class="bar"><h1>Beranda</h1><div><button class="gold" onclick="send('run',{jalan:true})">Mulai semua</button> <button onclick="send('run',{jalan:false})">Stop semua</button></div></div>
+<div class="stats" id="ringkas" style="margin-top:14px"></div>
+<section><h2>HP engine</h2><div id="devs"></div></section>
+</div>
+
+<div data-tab="baru">
+<h1>Folder baru</h1>
+<div class="langkah"><span id="l1">1. Game</span><span id="l2">2. Akun</span><span id="l3">3. Start</span></div>
+<section id="w1"><h2>Pilih game</h2><input id="wnama" maxlength="40" placeholder="Nama game, misalnya Grow a Garden">
+<input id="wlink" placeholder="Place ID, link game, atau link private server">
+<p class="dim">Kalau link dikosongkan, dipakai server default di menu Setting.</p><button class="primary" onclick="langkah1()">Lanjut</button></section>
+<section id="w2"><h2>Tambah akun</h2><textarea id="wakun" rows="6" placeholder="username:password:cookie (satu akun per baris)" style="-webkit-text-security:disc"></textarea>
+<button class="primary" onclick="langkah2()">Simpan akun</button> <button onclick="langkah(3)">Lewati</button></section>
+<section id="w3"><h2>Siap dijalankan</h2><p id="wringkas"></p><button class="gold" onclick="langkah3(true)">Start sekarang</button> <button onclick="langkah3(false)">Nanti saja</button></section>
+</div>
+
+<div data-tab="folder">
+<div class="bar"><div><h1 id="fjudul"></h1><small id="finfo"></small></div><div><button class="gold" id="frun"></button> <button class="primary" onclick="sub('akun');$('cookies').parentElement.open=true;$('cookies').focus()">+ Tambah akun</button></div></div>
+<div class="tabs"><button data-s="akun" onclick="sub('akun')">Akun</button><button data-s="server" onclick="sub('server')">Server</button><button data-s="statistik" onclick="sub('statistik')">Statistik</button><button data-s="hasil" onclick="sub('hasil')">Inventory</button></div>
+<div data-sub="akun">
+<div class="chips" id="saring"></div>
+<section><div class="alat"><input id="cari" placeholder="Cari username" oninput="renderTabel()">
+<select id="tujuan"></select><button onclick="banyak('pindah')">Pindahkan</button><button onclick="banyak('rejoin')">Rejoin</button><button class="danger" onclick="banyak('hapus')">Hapus</button></div>
+<small id="jumlahpilih"></small><div class="scroll"><table id="tabel"></table></div></section>
+<details><summary>Tambah akun ke folder ini</summary><textarea id="cookies" rows="4" placeholder="username:password:cookie (satu akun per baris)" style="-webkit-text-security:disc"></textarea>
+<button class="primary" onclick="tambahAkun()">Tambah akun</button></details>
+</div>
+<div data-sub="server" id="subserver"><section><h2>Server folder ini</h2><p class="dim" id="fsrv"></p>
+<label>Nama folder<input id="fnama" maxlength="40" oninput="formDirty=true"></label>
+<label>Link baru (kosongkan jika tidak diganti)<input id="flink" oninput="formDirty=true" placeholder="Place ID, link game, atau link private server"></label>
+<button class="primary" onclick="simpanFolder()">Simpan</button> <button onclick="simpanFolder(true)">Pakai server default</button> <button class="danger" onclick="hapusFolder()">Hapus folder</button></section></div>
+<div data-sub="statistik"><div class="stats" id="fstat"></div></div>
+<div data-sub="hasil"><section><div class="scroll"><table id="finv"></table></div><p class="dim">Data muncul setelah script Lua berjalan di dalam game.</p></section></div>
+</div>
+
 <div data-tab="setting">
-<section><div class="bar"><h2>HP engine</h2><div><button class="primary" onclick="send('run',{jalan:true})">Mulai semua</button> <button onclick="send('run',{jalan:false})">Stop semua</button></div></div>
-<div id="devs"></div></section>
-<section><h2 id="judulAkun">Akun Roblox</h2>
-<p class="dim">Akun dibagi otomatis: tiap HP maksimal 8, sisanya ke HP berikutnya.</p>
-<textarea id="cookies" rows="4" placeholder="username1:password1:cookie1&#10;username2:password2:cookie2" style="-webkit-text-security:disc"></textarea>
-<button class="primary" onclick="tambahAkun()">Tambah akun</button>
-<div id="list"></div></section>
+<h1>Setting</h1>
 <p class="dim">Pengaturan di bawah ini hanya untuk akun milikmu sendiri.</p>
-<details><summary>Server</summary><p class="dim" id="srv"></p>
+<details><summary>Server default</summary><p class="dim" id="srv"></p>
 <input id="value" placeholder="Place ID, link game, atau link private server"><button onclick="send('server',{value:$('value').value})">Simpan server</button></details>
 <details><summary>Fitur</summary><div id="fitur"></div></details>
 <details><summary>Grafik</summary><p class="dim">Berlaku setelah Stop lalu Mulai.</p>
@@ -884,7 +1019,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:240px;overflow:auto;f
 <div id="msg" role="status" onclick="this.textContent=''"></div>
 <script>
 const $ = id => document.getElementById(id);
-let me = null, data = null, ownerPilih = "", tabAktif = "setting";
+let me = null, data = null, ownerPilih = "", tabAktif = "beranda";
 const el = (tag, cls, text) => {
   const e = document.createElement(tag);
   e.className = cls || "";
@@ -916,7 +1051,7 @@ async function tampilApp() {
   $("pilih").classList.toggle("hidden", !admin);
   ownerPilih = me.username;
   shiftDirty = false; grafikDirty = false; shiftSig = "";
-  tab("setting");
+  tab("beranda");
   if (admin) await muatUser();
   refresh();
 }
@@ -938,20 +1073,111 @@ function gantiPw() {
   const baru = prompt("Password baru (min 6 karakter):");
   if (baru !== null) send("password", {old: lama, password: baru});
 }
-const UNTUK_OWNER = ["akun-tambah", "akun-hapus", "rejoin", "run", "device-remove"];
+const UNTUK_OWNER = ["folder-simpan", "folder-hapus", "folder-run", "akun-banyak", "akun-tambah", "akun-hapus", "rejoin", "run", "device-remove"];
 async function send(name, body) {
   $("msg").textContent = "Memproses...";
   let ok = false;
   try {
     const kirim = UNTUK_OWNER.includes(name) ? {...body, owner: ownerPilih} : body;
-    $("msg").textContent = (await call("/api/" + name, kirim)).message;
-    ok = true;
+    const d = await call("/api/" + name, kirim);
+    $("msg").textContent = d.message;
+    ok = d.id || true;
   } catch (e) { if (!e.auth) $("msg").textContent = e.message; }
   refresh();
   return ok;
 }
-async function tambahAkun() { if (await send("akun-tambah", {text: $("cookies").value})) $("cookies").value = ""; }
-function gantiOwner() { ownerPilih = $("owner").value; refresh(); }
+async function tambahAkun() { if (await send("akun-tambah", {text: $("cookies").value, folder: folderAktif})) $("cookies").value = ""; }
+function gantiOwner() { ownerPilih = $("owner").value; folderAktif = ""; wid = ""; dipilih.clear(); if (tabAktif === "folder" || tabAktif === "baru") tab("beranda"); refresh(); }
+
+let folderAktif = "", subAktif = "akun", saring = "Semua", formDirty = false, wid = "", sigTujuan = "";
+const dipilih = new Set();
+const kelompok = st => st === "In game" ? "Running" : warna(st) === "bad" ? "Butuh perhatian" : "Waiting";
+const akunFolder = () => data ? data.accounts.filter(a => a.folder === folderAktif) : [];
+function sub(s) {
+  subAktif = s;
+  for (const e of document.querySelectorAll("[data-sub]")) e.classList.toggle("hidden", e.dataset.sub !== s);
+  for (const b of document.querySelectorAll("[data-s]")) b.classList.toggle("on", b.dataset.s === s);
+}
+function bukaFolder(id) {
+  folderAktif = id; saring = "Semua"; formDirty = false; dipilih.clear();
+  $("cari").value = ""; $("cookies").value = ""; $("flink").value = "";
+  tab("folder"); sub("akun"); if (data) renderFolder(data);
+}
+function folderBaru() { wid = ""; $("wnama").value = $("wlink").value = $("wakun").value = ""; tab("baru"); langkah(1); }
+function langkah(n) {
+  for (let i = 1; i <= 3; i++) { $("w" + i).classList.toggle("hidden", i !== n); $("l" + i).classList.toggle("on", i === n); }
+  if (n === 3) $("wringkas").textContent = $("wnama").value + ": " + (data ? data.accounts.filter(a => a.folder === wid).length : 0) + " akun.";
+}
+async function langkah1() {
+  const id = await send("folder-simpan", {id: wid, name: $("wnama").value, value: $("wlink").value});
+  if (id) { wid = id; langkah(2); }
+}
+async function langkah2() {
+  if (await send("akun-tambah", {text: $("wakun").value, folder: wid})) { $("wakun").value = ""; await refresh(); langkah(3); }
+}
+async function langkah3(jalan) { if (await send("folder-run", {id: wid, jalan})) bukaFolder(wid); }
+async function simpanFolder(hapusServer) {
+  if (await send("folder-simpan", {id: folderAktif, name: $("fnama").value, value: hapusServer ? "" : $("flink").value, hapusServer: !!hapusServer})) { formDirty = false; $("flink").value = ""; refresh(); }
+}
+async function hapusFolder() {
+  if (confirm("Hapus folder ini?") && await send("folder-hapus", {id: folderAktif})) { folderAktif = ""; tab("beranda"); }
+}
+async function banyak(aksi) {
+  const ids = [...dipilih];
+  if (aksi === "hapus" && ids.length && !confirm("Hapus " + ids.length + " akun?")) return;
+  if (await send("akun-banyak", {aksi, ids, folder: $("tujuan").value})) { if (aksi !== "rejoin") dipilih.clear(); refresh(); }
+}
+const kartu = (judul, nilai) => { const c = el("section"); c.append(el("small", "", judul), el("b", "", angka(nilai))); return c; };
+function renderSamping(d) {
+  const daftar = d.folders.slice();
+  if (d.accounts.some(a => !a.folder)) daftar.push({id: "", name: "Tanpa folder"});
+  $("sidefolder").replaceChildren(...daftar.map(f => tombol(f.name + " (" + d.accounts.filter(a => a.folder === f.id).length + ")",
+    tabAktif === "folder" && folderAktif === f.id ? "on" : "", () => bukaFolder(f.id))));
+  const n = k => d.accounts.filter(a => kelompok(a.status) === k).length;
+  $("ringkas").replaceChildren(kartu("Total akun", d.accounts.length), kartu("Running", n("Running")), kartu("Waiting", n("Waiting")), kartu("Butuh perhatian", n("Butuh perhatian")));
+}
+function renderTabel() {
+  if (!data) return;
+  const semua = akunFolder(), q = $("cari").value.trim().toLowerCase();
+  for (const id of dipilih) if (!semua.some(a => String(a.id) === id)) dipilih.delete(id);
+  const tampil = semua.filter(a => (saring === "Semua" || kelompok(a.status) === saring) && a.name.toLowerCase().startsWith(q));
+  $("saring").replaceChildren(...["Semua", "Running", "Waiting", "Butuh perhatian"].map(k =>
+    tombol(k + " " + (k === "Semua" ? semua.length : semua.filter(a => kelompok(a.status) === k).length), saring === k ? "on" : "", () => { saring = k; dipilih.clear(); renderTabel(); })));
+  const cek = (on, fn) => { const c = el("input"); c.type = "checkbox"; c.checked = on; c.onchange = () => fn(c.checked); return c; };
+  const baris = (tag, isi) => { const tr = el("tr"); tr.append(...isi.map(x => { const td = el(tag); td.append(x); return td; })); return tr; };
+  const hp = Object.fromEntries(data.devices.map(v => [v.id, v.name]));
+  $("tabel").replaceChildren(
+    baris("th", [cek(tampil.length > 0 && tampil.every(a => dipilih.has(String(a.id))), on => { for (const a of tampil) on ? dipilih.add(String(a.id)) : dipilih.delete(String(a.id)); renderTabel(); }), "Akun", "Status", "HP / slot", "RAM (MB)", "Rejoin"]),
+    ...tampil.map(a => baris("td", [cek(dipilih.has(String(a.id)), on => { on ? dipilih.add(String(a.id)) : dipilih.delete(String(a.id)); renderTabel(); }),
+      a.name, el("span", "badge " + warna(a.status), a.status), a.device ? hp[a.device] + " / " + (a.slot + 1) : "-", angka(a.ramMb), String(a.rejoins)])));
+  $("jumlahpilih").textContent = tampil.length ? dipilih.size + " dipilih" : "Tidak ada akun.";
+}
+function renderFolder(d) {
+  const f = d.folders.find(x => x.id === folderAktif) || (folderAktif ? null : {id: "", name: "Tanpa folder", run: true, server: ""});
+  if (!f) { if (tabAktif === "folder") tab("beranda"); return; }
+  const semua = akunFolder();
+  $("fjudul").textContent = f.name;
+  $("finfo").textContent = (f.run ? "Aktif" : "Berhenti") + " | " + semua.length + " akun | server " + (f.server || "default");
+  $("frun").classList.toggle("hidden", !f.id);
+  $("frun").textContent = f.run ? "Stop" : "Start";
+  $("frun").onclick = () => send("folder-run", {id: f.id, jalan: !f.run});
+  document.querySelector("[data-s=server]").classList.toggle("hidden", !f.id);
+  $("fsrv").textContent = "Saat ini: " + (f.server || "server default");
+  if (!formDirty) $("fnama").value = f.name;
+  const sig = JSON.stringify([folderAktif, d.folders.map(x => [x.id, x.name])]);
+  if (sig !== sigTujuan) {
+    sigTujuan = sig;
+    $("tujuan").replaceChildren(...[{id: "", name: "Tanpa folder"}, ...d.folders].filter(x => x.id !== folderAktif).map(x => { const o = el("option", "", "Ke: " + x.name); o.value = x.id; return o; }));
+  }
+  renderTabel();
+  const inv = semua.filter(a => a.inv);
+  const total = fn => inv.reduce((n, a) => n + fn(a.inv), 0);
+  const items = [...new Set(inv.flatMap(a => Object.keys(a.inv.items || {})))].sort();
+  $("fstat").replaceChildren(kartu("Akun", semua.length), kartu("Running", semua.filter(a => a.status === "In game").length),
+    kartu("Total rejoin", semua.reduce((n, a) => n + a.rejoins, 0)), kartu("Total gems", total(i => i.gems)),
+    ...items.map(k => kartu(k.replace(/^sc_/, ""), total(i => i.items[k] || 0))));
+  tabelInv($("finv"), semua);
+}
 async function muatUser() {
   const list = (await call("/api/users", {})).users;
   $("owner").replaceChildren(...list.map(u => { const o = el("option", "", u.username); o.value = u.username; return o; }));
@@ -1037,7 +1263,6 @@ function renderSettings(s) {
   }));
 }
 function renderSetting(d) {
-  const hpNama = Object.fromEntries(d.devices.map(v => [v.id, v.name]));
   $("devs").replaceChildren(...(d.devices.length ? d.devices.map(v => {
     const box = el("div", "hp"), screen = el("div", "screen");
     const isi = d.accounts.filter(a => a.device === v.id);
@@ -1054,18 +1279,6 @@ function renderSetting(d) {
     box.append(el("b", "", v.name + " (" + isi.length + "/8)"), el("br"), el("small", "", info), screen, aksi);
     return box;
   }) : [el("p", "dim", "Belum ada HP. Jalankan hub_user.js di HP dan login dengan akun " + d.owner + ".")]));
-  $("judulAkun").textContent = "Akun Roblox (" + d.accounts.length + ")";
-  $("list").replaceChildren(...d.accounts.map(a => {
-    const row = el("div", "acc"), info = el("div");
-    info.append(el("b", "", a.name), el("br"), el("small", "",
-      (a.device ? hpNama[a.device] + ", slot " + (a.slot + 1) : "Belum dapat HP")
-      + (a.ramMb != null ? " | RAM " + angka(a.ramMb) + " MB" : "") + " | Rejoin " + a.rejoins));
-    const re = tombol("Rejoin", "", () => send("rejoin", {id: a.id}));
-    re.disabled = !a.device || a.status === "HP offline";
-    row.append(info, el("span", "badge " + warna(a.status), a.status), re,
-      tombol("Hapus", "danger", () => { if (confirm("Hapus " + a.name + "?")) send("akun-hapus", {id: a.id}); }));
-    return row;
-  }));
   // simpan posisi buka/tutup log saat digambar ulang
   const buka = new Set([...$("logs").querySelectorAll("details[open]")].map(e => e.dataset.id));
   $("logs").replaceChildren(...d.devices.map(v => {
@@ -1080,19 +1293,24 @@ function renderInventory(d) {
   const jumlah = fn => d.accounts.reduce((n, a) => n + (a.inv ? fn(a.inv) : 0), 0);
   const hero = inv => Object.values(inv.items || {}).reduce((x, y) => x + y, 0);
   const label = k => k.replace(/^sc_/, "");
-  const kartu = (judul, nilai) => { const c = el("section"); c.append(el("small", "", judul), el("b", "", angka(nilai))); return c; };
   $("stats").replaceChildren(
     kartu("Total gems", jumlah(i => i.gems)), kartu("Total hero", jumlah(hero)),
     ...items.map(k => kartu(label(k), jumlah(i => i.items[k] || 0))));
+  tabelInv($("inv"), d.accounts);
+}
+function tabelInv(tabel, akun) {
+  const items = [...new Set(akun.flatMap(a => Object.keys(a.inv?.items || {})))].sort();
+  const label = k => k.replace(/^sc_/, "");
+  const hero = inv => Object.values(inv.items || {}).reduce((x, y) => x + y, 0);
   const baris = (tag, sel) => { const tr = el("tr"); tr.append(...sel.map(x => el(tag, "", x))); return tr; };
   const lalu = at => {
     if (!at) return "-";
     const s = Math.max(0, Math.round((Date.now() - at) / 1000));
     return s < 90 ? s + " dtk lalu" : s < 5400 ? Math.round(s / 60) + " mnt lalu" : Math.round(s / 3600) + " jam lalu";
   };
-  $("inv").replaceChildren(
+  tabel.replaceChildren(
     baris("th", ["Akun", "Status", "Team Power", "Level", "Gems", ...items.map(label), "Total hero", "Update"]),
-    ...d.accounts.map(a => baris("td", a.inv
+    ...akun.map(a => baris("td", a.inv
       ? [a.name, a.inv.status || "-", a.inv.teamPower || "-", angka(a.inv.level), angka(a.inv.gems), ...items.map(k => angka(a.inv.items?.[k] || 0)), angka(hero(a.inv)), lalu(a.inv.at)]
       : [a.name, "-", "-", "-", "-", ...items.map(() => "-"), "-", "belum ada"])));
 }
@@ -1108,6 +1326,8 @@ async function refresh() {
     $("who").textContent = me.username + " (" + me.role + ")";
     data = d;
     renderSetting(d);
+    renderSamping(d);
+    renderFolder(d);
     renderInventory(d);
     // pengaturan selalu milik sendiri
     const sendiri = d.owner === me.username ? d : await call("/api/data");
@@ -1183,7 +1403,10 @@ require("http").createServer(async (req, res) => {
 
         const nama = url.pathname.slice(5);
         if (nama === "data") return reply(200, { me, ...dataPanel(owner) });
-        if (req.method === "POST" && nama === "akun-tambah") return reply(200, { message: await tambahAkun(owner, body.text) });
+        if (req.method === "POST" && nama === "akun-tambah") return reply(200, { message: await tambahAkun(owner, body.text, body.folder) });
+        if (req.method === "POST" && ["folder-simpan", "folder-hapus", "folder-run", "akun-banyak"].includes(nama)) {
+            return reply(200, aksiFolder(nama, body, owner));
+        }
         if (req.method === "POST" && ["akun-hapus", "rejoin", "run", "device-remove"].includes(nama)) {
             return reply(200, { message: aksiAkun(nama, body, owner) });
         }
