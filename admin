@@ -513,6 +513,105 @@ const hpMilik = (cfg, owner) => Object.entries(cfg.devices || {})
     .filter(([, d]) => d.owner === owner)
     .sort((a, b) => a[1].createdAt - b[1].createdAt);
 
+// ---------- TRADE: penampung mendatangi server pemberi ----------
+const BATAS_TRADE = 4 * 60 * 1000, JEDA_GAGAL = 2 * 60 * 1000, SEGAR = 30000;
+const laporanTrade = new Map(); // userId -> { placeId, jobId, stok, at }
+const sesiTrade = new Map();    // owner -> { pasangan, gagal, tujuan, log }
+
+const sesiOwner = owner => {
+    if (!sesiTrade.has(owner)) sesiTrade.set(owner, { pasangan: new Map(), gagal: new Map(), tujuan: new Map(), log: [] });
+    return sesiTrade.get(owner);
+};
+const setelanTrade = (cfg, owner) => (cfg.trade ||= {})[owner] ||= { on: false, roles: {}, items: ["sc_lioness", "sc_herox", "sc_moonfang", "sc_soulking"], itemType: "egg" };
+const segar = id => { const l = laporanTrade.get(String(id)); return l && Date.now() - l.at < SEGAR ? l : null; };
+const isiStok = (l, items) => items.reduce((n, k) => n + bulat(l?.stok?.[k]), 0);
+
+function catatTrade(s, teks) {
+    s.log.unshift({ at: Date.now(), teks });
+    s.log.length = Math.min(s.log.length, 30);
+}
+
+function simpanLaporanTrade(cfg, owner, trade) {
+    const punya = new Set((cfg.akun?.[owner] || []).map(a => String(a.userId)));
+    for (const [uid, d] of Object.entries(trade || {})) {
+        if (!punya.has(uid) || !d) continue;
+        if (!Number.isSafeInteger(d.placeId) || !/^[A-Za-z0-9-]{0,64}$/.test(d.jobId || "")) continue;
+        laporanTrade.set(uid, { placeId: d.placeId, jobId: d.jobId || "", stok: d.stok || null, at: Date.now() });
+    }
+}
+
+function aturTrade(cfg, owner) {
+    const t = setelanTrade(cfg, owner), s = sesiOwner(owner);
+    if (!t.on) { s.pasangan.clear(); s.tujuan.clear(); s.gagal.clear(); return; }
+    const akun = cfg.akun?.[owner] || [];
+    const aktifkan = a => a.device && online(a.device) && cfg.devices?.[a.device]?.jalan !== false;
+    const nama = id => akun.find(a => String(a.userId) === id)?.username || id;
+
+    for (const [penampung, p] of s.pasangan) {
+        const pemberi = akun.find(a => String(a.userId) === p.pemberi);
+        const l = segar(p.pemberi);
+        const stok = l?.stok ? isiStok(l, t.items) : null;
+        let alasan = "";
+        if (t.roles[penampung] !== "penampung" || t.roles[p.pemberi] !== "pemberi" || !pemberi || !aktifkan(pemberi)) alasan = "dibatalkan";
+        else if (l && l.jobId && l.jobId !== p.jobId) alasan = "pemberi pindah server";
+        else if (stok === 0) alasan = "selesai";
+        else if (Date.now() - p.sejak > BATAS_TRADE) alasan = "gagal (lewat 4 menit)";
+        if (stok !== null && stok < p.stok) { p.stok = stok; p.sejak = Date.now(); } // terkirim sebagian, lanjut
+        if (!alasan) continue;
+        catatTrade(s, nama(p.pemberi) + " -> " + nama(penampung) + ": " + alasan);
+        if (alasan.startsWith("gagal")) s.gagal.set(p.pemberi, Date.now() + JEDA_GAGAL);
+        s.pasangan.delete(penampung);
+    }
+
+    const dipakai = new Set([...s.pasangan.values()].map(p => p.pemberi));
+    for (const r of akun) {
+        const rid = String(r.userId);
+        if (t.roles[rid] !== "penampung" || s.pasangan.has(rid) || !aktifkan(r)) continue;
+        const x = akun.find(a => {
+            const id = String(a.userId), l = segar(id);
+            return t.roles[id] === "pemberi" && !dipakai.has(id) && aktifkan(a) && (s.gagal.get(id) || 0) < Date.now()
+                && l?.jobId && l.stok && isiStok(l, t.items) > 0;
+        });
+        if (!x) continue;
+        const id = String(x.userId), l = segar(id);
+        s.pasangan.set(rid, { pemberi: id, jobId: l.jobId, stok: isiStok(l, t.items), sejak: Date.now() });
+        // penampung tetap di server terakhir sampai ada tujuan baru
+        s.tujuan.set(rid, { type: "public", link: "roblox://experiences/start?placeId=" + l.placeId + "&gameInstanceId=" + l.jobId });
+        dipakai.add(id);
+        catatTrade(s, r.username + " menuju server " + x.username);
+    }
+}
+
+function perintahTrade(cfg, owner, uid) {
+    const t = setelanTrade(cfg, owner), s = sesiOwner(owner), id = String(uid);
+    const role = t.roles[id];
+    if (!t.on || !role) return null;
+    const peer = role === "penampung" ? s.pasangan.get(id)?.pemberi
+        : [...s.pasangan].find(([, p]) => p.pemberi === id)?.[0];
+    return { role, peerId: peer ? Number(peer) : null, items: t.items, itemType: t.itemType };
+}
+
+function aksiTrade(nama, body, owner) {
+    const cfg = load(), t = setelanTrade(cfg, owner);
+    if (nama === "trade-simpan") {
+        const punya = new Set((cfg.akun?.[owner] || []).map(a => String(a.userId)));
+        const items = [...new Set(String(body.items || "").split(",").map(x => x.trim()).filter(x => /^[\w-]{1,40}$/.test(x)))].slice(0, 20);
+        if (!items.length) throw new Error("Isi minimal satu item.");
+        if (!/^[\w-]{1,20}$/.test(String(body.itemType || ""))) throw new Error("Tipe item tidak valid.");
+        t.items = items;
+        t.itemType = body.itemType;
+        t.roles = Object.fromEntries(Object.entries(body.roles || {}).filter(([id, r]) => punya.has(id) && (r === "pemberi" || r === "penampung")));
+        save(cfg);
+        return { message: "Setelan trade disimpan." };
+    }
+    const roles = Object.values(t.roles);
+    if (body.jalan && !(roles.includes("pemberi") && roles.includes("penampung"))) throw new Error("Pilih minimal 1 pemberi dan 1 penampung, lalu simpan.");
+    t.on = !!body.jalan;
+    aturTrade(cfg, owner);
+    save(cfg);
+    return { message: t.on ? "Trade dimulai." : "Trade dihentikan." };
+}
+
 // ---------- FOLDER PER GAME ----------
 const folderMilik = (cfg, owner) => (cfg.folders ||= {})[owner] ||= [];
 const folderDari = (cfg, owner, id) => (cfg.folders?.[owner] || []).find(f => f.id === id);
@@ -568,7 +667,7 @@ function simpanInventory(cfg, owner, inv) {
     }
 }
 
-function lapor(me, { id, name, state, events, inv, impor, av, v }) {
+function lapor(me, { id, name, state, events, trade, inv, impor, av, v }) {
     if (!/^\w+$/.test(id || "")) throw new Error("ID tidak valid.");
     const owner = me.username;
     const cfg = load();
@@ -601,17 +700,21 @@ function lapor(me, { id, name, state, events, inv, impor, av, v }) {
 
     bagiAkun(cfg, owner);
     simpanInventory(cfg, owner, inv);
+    simpanLaporanTrade(cfg, owner, trade);
+    setelanTrade(cfg, owner);
+    aturTrade(cfg, owner);
     if (JSON.stringify(cfg) !== sebelum) save(cfg);
 
     for (const e of (events || []).slice(0, 20)) {
         kirimNotif(owner, `[${d.name} | ${owner}] ${String(e.text || "").slice(0, 300)}`);
     }
     const akun = (cfg.akun?.[owner] || []).filter(a => a.device === id)
-        .map(({ userId, username, cookie, slot, folder }) => ({ userId, username, cookie, slot, server: folderDari(cfg, owner, folder)?.server || undefined }));
+        .map(({ userId, username, cookie, slot, folder }) => ({ userId, username, cookie, slot, server: sesiOwner(owner).tujuan.get(String(userId)) || folderDari(cfg, owner, folder)?.server || undefined }));
     const akunV = crypto.createHash("sha1").update(JSON.stringify(akun)).digest("hex");
     const st = settingsHub(owner);
     return {
         jalan: d.jalan !== false,
+        trade: Object.fromEntries(akun.map(x => [x.userId, perintahTrade(cfg, owner, x.userId)]).filter(([, p]) => p)),
         rejoin: live.rejoin.splice(0),
         akunV,
         akun: av !== akunV ? akun : undefined,
@@ -788,6 +891,12 @@ function dataPanel(owner) {
     const st = settingsHub(owner);
     return {
         owner, devices, accounts,
+        trade: {
+            ...setelanTrade(cfg, owner),
+            pasangan: [...sesiOwner(owner).pasangan].map(([penampung, p]) => ({ penampung, pemberi: p.pemberi })),
+            log: sesiOwner(owner).log,
+            stok: Object.fromEntries(accounts.map(a => { const l = segar(a.id); return [a.id, l?.stok ? isiStok(l, setelanTrade(cfg, owner).items) : null]; }))
+        },
         folders: (cfg.folders?.[owner] || []).map(f => ({ id: f.id, name: f.name, run: f.run !== false, server: f.server?.type || "" })),
         settings: { server: st.server?.type || "belum diisi", features: st.features, shift: st.shift, script: st.script, fps: st.fps, res: st.res, webhook: !!cfg.userSettings?.[owner]?.webhook }
     };
@@ -941,6 +1050,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:240px;overflow:auto;f
 <div id="sidefolder"></div>
 <button id="baru" onclick="folderBaru()">+ Folder baru</button>
 <div class="judul">LAINNYA</div>
+<button data-t="trade" onclick="tab('trade')">Trade</button>
 <button data-t="inventory" onclick="tab('inventory')">Hasil</button>
 <button data-t="setting" onclick="tab('setting')">Setting</button>
 <div class="bawah"><small id="who"></small><button onclick="gantiPw()">Password</button><button onclick="keluar()">Keluar</button></div>
@@ -952,6 +1062,16 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:240px;overflow:auto;f
 <div class="bar"><h1>Beranda</h1><div><button class="gold" onclick="send('run',{jalan:true})">Mulai semua</button> <button onclick="send('run',{jalan:false})">Stop semua</button></div></div>
 <div class="stats" id="ringkas" style="margin-top:14px"></div>
 <section><h2>HP engine</h2><div id="devs"></div></section>
+</div>
+
+<div data-tab="trade">
+<div class="bar"><div><h1>Trade hub</h1><small id="tinfo"></small></div><button class="gold" id="trun"></button></div>
+<section style="margin-top:14px"><h2>Sebelum mulai</h2><div id="tcek"></div></section>
+<section><h2>Peran akun</h2><div class="scroll"><table id="tperan"></table></div>
+<label>Item yang dikirim (pisahkan koma)<input id="titems" oninput="tradeDirty=true"></label>
+<label>Tipe item<input id="ttipe" oninput="tradeDirty=true"></label>
+<button class="primary" onclick="simpanTrade()">Simpan</button></section>
+<section><h2>Aktivitas</h2><div id="tlog"></div></section>
 </div>
 
 <div data-tab="baru">
@@ -1073,7 +1193,7 @@ function gantiPw() {
   const baru = prompt("Password baru (min 6 karakter):");
   if (baru !== null) send("password", {old: lama, password: baru});
 }
-const UNTUK_OWNER = ["folder-simpan", "folder-hapus", "folder-run", "akun-banyak", "akun-tambah", "akun-hapus", "rejoin", "run", "device-remove"];
+const UNTUK_OWNER = ["trade-simpan", "trade-run", "folder-simpan", "folder-hapus", "folder-run", "akun-banyak", "akun-tambah", "akun-hapus", "rejoin", "run", "device-remove"];
 async function send(name, body) {
   $("msg").textContent = "Memproses...";
   let ok = false;
@@ -1087,7 +1207,7 @@ async function send(name, body) {
   return ok;
 }
 async function tambahAkun() { if (await send("akun-tambah", {text: $("cookies").value, folder: folderAktif})) $("cookies").value = ""; }
-function gantiOwner() { ownerPilih = $("owner").value; folderAktif = ""; wid = ""; dipilih.clear(); if (tabAktif === "folder" || tabAktif === "baru") tab("beranda"); refresh(); }
+function gantiOwner() { ownerPilih = $("owner").value; folderAktif = ""; wid = ""; tradeDirty = false; dipilih.clear(); if (tabAktif === "folder" || tabAktif === "baru") tab("beranda"); refresh(); }
 
 let folderAktif = "", subAktif = "akun", saring = "Semua", formDirty = false, wid = "", sigTujuan = "";
 const dipilih = new Set();
@@ -1128,6 +1248,33 @@ async function banyak(aksi) {
   if (await send("akun-banyak", {aksi, ids, folder: $("tujuan").value})) { if (aksi !== "rejoin") dipilih.clear(); refresh(); }
 }
 const kartu = (judul, nilai) => { const c = el("section"); c.append(el("small", "", judul), el("b", "", angka(nilai))); return c; };
+let tradeDirty = false, roleDraft = {};
+function renderTrade(d) {
+  const t = d.trade;
+  if (!tradeDirty) { roleDraft = {...t.roles}; $("titems").value = t.items.join(", "); $("ttipe").value = t.itemType; }
+  const nama = Object.fromEntries(d.accounts.map(a => [String(a.id), a.name]));
+  const n = r => Object.values(t.roles).filter(x => x === r).length;
+  $("tinfo").textContent = (t.on ? "Berjalan" : "Berhenti") + " | " + n("pemberi") + " pemberi, " + n("penampung") + " penampung";
+  $("trun").textContent = t.on ? "Stop trade" : "Start trade";
+  $("trun").onclick = () => send("trade-run", {jalan: !t.on});
+  const jalan = r => d.accounts.some(a => t.roles[a.id] === r && a.status === "In game");
+  $("tcek").replaceChildren(...[["Ada penampung yang in game", jalan("penampung")], ["Ada pemberi yang in game", jalan("pemberi")], ["Pemberi sudah melapor dan punya item", d.accounts.some(a => t.roles[a.id] === "pemberi" && t.stok[a.id] > 0)]]
+    .map(([teks, ok]) => el("div", ok ? "ok" : "dim", (ok ? "[OK] " : "[ ] ") + teks)));
+  if (document.activeElement?.closest("#tperan")) return;
+  const tr = isi => { const r = el("tr"); r.append(...isi.map(x => { const td = el("td"); td.append(x); return td; })); return r; };
+  $("tperan").replaceChildren(tr(["Akun", "Peran", "Status", "Stok", "Pasangan"]), ...d.accounts.map(a => {
+    const s = el("select");
+    for (const [v, teks] of [["", "-"], ["pemberi", "Pemberi"], ["penampung", "Penampung"]]) { const o = el("option", "", teks); o.value = v; s.append(o); }
+    s.value = roleDraft[a.id] || "";
+    s.onchange = () => { roleDraft[a.id] = s.value; tradeDirty = true; };
+    const p = t.pasangan.find(x => x.pemberi === String(a.id) || x.penampung === String(a.id));
+    return tr([a.name, s, a.status, angka(t.stok[a.id]), p ? nama[p.pemberi === String(a.id) ? p.penampung : p.pemberi] : "-"]);
+  }));
+  $("tlog").replaceChildren(...(t.log.length ? t.log.map(x => el("div", "", new Date(x.at).toLocaleTimeString("id-ID") + "  " + x.teks)) : [el("p", "dim", "Belum ada aktivitas.")]));
+}
+async function simpanTrade() {
+  if (await send("trade-simpan", {roles: roleDraft, items: $("titems").value, itemType: $("ttipe").value.trim()})) { tradeDirty = false; refresh(); }
+}
 function renderSamping(d) {
   const daftar = d.folders.slice();
   if (d.accounts.some(a => !a.folder)) daftar.push({id: "", name: "Tanpa folder"});
@@ -1327,6 +1474,7 @@ async function refresh() {
     data = d;
     renderSetting(d);
     renderSamping(d);
+    renderTrade(d);
     renderFolder(d);
     renderInventory(d);
     // pengaturan selalu milik sendiri
@@ -1402,6 +1550,7 @@ require("http").createServer(async (req, res) => {
         const owner = (minta && findUser(load(), minta)?.username) || me.username;
 
         const nama = url.pathname.slice(5);
+        if (req.method === "POST" && ["trade-simpan", "trade-run"].includes(nama)) return reply(200, { message: aksiTrade(nama, body, owner) });
         if (nama === "data") return reply(200, { me, ...dataPanel(owner) });
         if (req.method === "POST" && nama === "akun-tambah") return reply(200, { message: await tambahAkun(owner, body.text, body.folder) });
         if (req.method === "POST" && ["folder-simpan", "folder-hapus", "folder-run", "akun-banyak"].includes(nama)) {
