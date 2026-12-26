@@ -946,6 +946,7 @@ function terapkanAkun(akun, akunV) {
 // ---------- DATA DARI SCRIPT LUA ----------
 // Hanya mendengar di 127.0.0.1. Data ditampung lalu dikirim ke panel pada laporan berikutnya.
 let inventory = {};
+let tradeLapor = {}, tradeCmd = {}, tradeCmdAt = 0; // jembatan script trade <-> panel
 function terimaInventory() {
     require("http").createServer((req, res) => {
         let raw = "";
@@ -959,6 +960,14 @@ function terimaInventory() {
                     if (!cfg.script || !cfg.accounts.some(a => String(a.userId) === url.searchParams.get("userId"))) throw new Error("belum ada");
                     res.setHeader("Content-Type", "application/json");
                     return res.end(JSON.stringify(cfg.script));
+                }
+                if (req.method === "POST" && url.pathname === "/trade") {
+                    const t = JSON.parse(raw);
+                    if (!load().accounts.some(a => a.userId === t.userId)) throw new Error("akun tidak dikenal");
+                    tradeLapor[t.userId] = { placeId: t.placeId, jobId: t.jobId, stok: t.stok };
+                    res.setHeader("Content-Type", "application/json");
+                    // perintah basi (panel putus) tidak dipakai
+                    return res.end(JSON.stringify(Date.now() - tradeCmdAt < 30000 && tradeCmd[t.userId] || {}));
                 }
                 if (req.method !== "POST" || req.url !== "/inv") throw new Error("tidak dikenal");
                 const d = JSON.parse(raw);
@@ -1168,7 +1177,8 @@ async function sambung() {
     let cookie = null, tersambung = null;
     console.log(`Menyambung ke admin sebagai "${c.username}" (${c.name})... (Ctrl+C untuk keluar)`);
     while (true) {
-        const ev = events.splice(0), inv = inventory;
+        const ev = events.splice(0), inv = inventory, trade = tradeLapor;
+        tradeLapor = {};
         inventory = {};
         try {
             if (!cookie) cookie = await loginHub(c);
@@ -1179,12 +1189,14 @@ async function sambung() {
             const res = await fetch(c.hub + "/api/agent", {
                 method: "POST",
                 headers: { "x-hub": "1", Cookie: cookie },
-                body: JSON.stringify({ id: c.agentId, name: c.name, state: state(), events: ev, inv, impor, av: lokal.akunV, v: lokal.script ? settingsV : 0 }),
+                body: JSON.stringify({ id: c.agentId, name: c.name, state: state(), events: ev, trade, inv, impor, av: lokal.akunV, v: lokal.script ? settingsV : 0 }),
                 signal: AbortSignal.timeout(10000)
             });
             if (res.status === 401) { cookie = null; throw new Error("Sesi habis, login ulang."); }
             if (!res.ok) throw new Error((await res.json().catch(() => ({}))).message || "HTTP " + res.status);
-            const { jalan, rejoin, akun, akunV, settings } = await res.json();
+            const { jalan, rejoin, akun, akunV, settings, trade: perintah } = await res.json();
+            tradeCmd = perintah || {};
+            tradeCmdAt = Date.now();
             if (!lokal.pindah) save({ ...load(), pindah: true });
             if (settings) terapkanSettings(settings);
             if (akun) terapkanAkun(akun, akunV);
