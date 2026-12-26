@@ -532,7 +532,7 @@ function simpanInventory(cfg, owner, inv) {
     for (const [uid, d] of Object.entries(inv || {})) {
         if (!punya.has(uid) || !d) continue;
         const items = Object.fromEntries(Object.entries(d.items || {})
-            .filter(([k]) => /^[\\w-]{1,40}$/.test(k)).slice(0, 50).map(([k, v]) => [k, bulat(v)]));
+            .filter(([k]) => /^[\w-]{1,40}$/.test(k)).slice(0, 50).map(([k, v]) => [k, bulat(v)]));
         // Status dan Team Power disimpan sebagai teks agar format seperti "12.5K" tetap utuh.
         const status = String(d.status ?? "").slice(0, 100);
         const teamPower = String(d.teamPower ?? "").slice(0, 50);
